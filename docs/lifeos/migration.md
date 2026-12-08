@@ -1,0 +1,60 @@
+# Upgrade from 0005_chat to LifeOS core
+
+Revision `0006_lifeos_core` runs in a PostgreSQL transaction. Existing category IDs, titles and links stay intact. All existing categories receive priority 3, autonomy L0 and active status. An exact title match with one or more existing categories skips that seed entirely. Both duplicate rows retain their IDs and conservative defaults. A missing seed title creates a new area with its specified policy. The Alembic revision records completion, so subsequent starts preserve edits, renames and deletions. Legacy tasks keep date-only deadlines and unknown timestamps. Their source is `legacy_unknown`. New direct entries default to `owner_direct`.
+
+## Backup and rehearsal
+
+Use PowerShell in the deployment directory. Set `$project` to the verified source Compose project and `$backupDir` to a private, backed-up directory. Preserve the 0005 application image or checkout for rollback. Stop writers, including external database clients, before taking the final backup. Check each command's exit status before proceeding. Keep writers stopped through cutover if this dump will be the rollback point.
+
+```powershell
+docker compose -p $project ps
+docker compose -p $project stop api indexer
+$stamp = [guid]::NewGuid().ToString('N')
+$dbContainer = docker compose -p $project ps -q db
+$archive = Join-Path $backupDir "lifeos-$stamp.dump"
+docker compose -p $project exec -T db sh -ec 'umask 077; pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$1"; pg_restore -l "$1" >/dev/null' sh "/tmp/$stamp.dump"
+docker cp "${dbContainer}:/tmp/$stamp.dump" $archive
+Get-FileHash $archive -Algorithm SHA256
+```
+
+Restore the archive into a **new empty database** on a separate pgvector PostgreSQL 16 Compose stack with a separate volume. Use a fresh project name, an available loopback API port and disposable credentials. Supply the candidate application image/build context. Do not mount the source volume. In these commands `$lab` identifies that isolated project.
+
+```powershell
+docker compose -p $lab up -d --wait db
+$labDb = docker compose -p $lab ps -q db
+docker cp $archive "${labDb}:/tmp/$stamp.dump"
+$copy = "restore_$stamp"
+docker compose -p $lab exec -T db sh -ec 'createdb -U "$POSTGRES_USER" "$1"; pg_restore --exit-on-error --single-transaction --no-owner -U "$POSTGRES_USER" -d "$1" "$2"' sh $copy "/tmp/$stamp.dump"
+docker compose -p $lab run --rm --build --no-deps -e "POSTGRES_DB=$copy" api alembic current
+```
+
+Verify the restored revision is `0005_chat`. Compare counts from the following query before and after the rehearsal. Also compare representative IDs, linked tasks, date-only deadlines and index profiles against the source in a private session. Avoid printing chat or document bodies into shared logs.
+
+```powershell
+$counts = "SELECT (SELECT count(*) FROM tasks) AS tasks,(SELECT count(*) FROM notes) AS notes,(SELECT count(*) FROM documents) AS documents,(SELECT count(*) FROM chunks) AS chunks,(SELECT count(*) FROM chat_turns) AS turns"
+docker compose -p $lab exec -T db sh -ec 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -c "$2"' sh $copy $counts
+docker compose -p $lab run --rm --no-deps -e "POSTGRES_DB=$copy" api alembic upgrade 0006_lifeos_core
+docker compose -p $lab run --rm --no-deps -e "POSTGRES_DB=$copy" api alembic current
+docker compose -p $lab exec -T db sh -ec 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -c "$2"' sh $copy $counts
+```
+
+## Upgrade and rollback
+
+After a verified rehearsal, build the candidate image on the intended source project and apply the revision with the writers stopped.
+
+```powershell
+docker compose -p $project build api
+docker compose -p $project run --rm --no-deps api alembic upgrade 0006_lifeos_core
+docker compose -p $project run --rm --no-deps api alembic current
+docker compose -p $project up -d --wait api indexer
+```
+
+The downgrade refuses to discard LifeOS fields, edits and history. For rollback, stop writers again and retain the upgraded database for reconciliation of any writes since the backup. Restore the verified archive into another fresh database using the `createdb` and `pg_restore` commands above on the intended recovery server. Verify its revision and counts with the preserved 0005 application. Point that application and indexer to the recovered database before starting them. For a recovered database on the original project's DB service, use the previous checkout and image with these PowerShell commands.
+
+```powershell
+$env:POSTGRES_DB = $copy
+docker compose -p $project run --rm --no-deps api alembic current
+docker compose -p $project up -d --no-deps --force-recreate api indexer
+```
+
+Persist the verified recovered database name in the deployment environment before the next restart. Protect the backup and temporary dump files as personal data.

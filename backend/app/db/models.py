@@ -2,7 +2,7 @@ from datetime import date, datetime
 from uuid import UUID, uuid4
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, func, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,6 +18,14 @@ class Record(Base):
 
 class Category(Record):
     __tablename__ = "categories"
+    __table_args__ = (
+        CheckConstraint("strategic_priority BETWEEN 1 AND 5", name="area_priority"),
+        CheckConstraint("autonomy_level IN ('L0','L1','L2')", name="area_autonomy"),
+    )
+
+    strategic_priority: Mapped[int] = mapped_column(server_default="3")
+    autonomy_level: Mapped[str] = mapped_column(String(2), server_default="L0")
+    active: Mapped[bool] = mapped_column(server_default=true())
 
 
 class Conversation(Base):
@@ -54,22 +62,36 @@ class ClassifiedRecord(Record):
 
 class Project(ClassifiedRecord):
     __tablename__ = "projects"
+    __table_args__ = (CheckConstraint("status IN ('active','done','cancelled')", name="projects_status"),)
+
+    status: Mapped[str] = mapped_column(String(16), server_default="active")
+    goal_id: Mapped[int | None] = mapped_column(ForeignKey("goals.id", ondelete="SET NULL"))
 
     description: Mapped[str] = mapped_column(Text, server_default="")
 
 
 class Goal(ClassifiedRecord):
     __tablename__ = "goals"
+    __table_args__ = (CheckConstraint("status IN ('active','done','cancelled')", name="goals_status"),)
+
+    status: Mapped[str] = mapped_column(String(16), server_default="active")
+    success_criteria: Mapped[str] = mapped_column(Text, server_default="")
 
     description: Mapped[str] = mapped_column(Text, server_default="")
     target_date: Mapped[date | None]
 
 
+TASK_STATES = "('inbox','todo','in_progress','waiting','deferred','done','cancelled')"
+
+
 class Task(ClassifiedRecord):
     __tablename__ = "tasks"
     __table_args__ = (
-        CheckConstraint("status IN ('todo', 'in_progress', 'done')", name="task_status"),
-        CheckConstraint("priority IN ('low', 'normal', 'high')", name="task_priority"),
+        CheckConstraint(f"status IN {TASK_STATES}", name="task_status"),
+        CheckConstraint("priority IN ('critical','high','normal','low')", name="task_priority"),
+        CheckConstraint("estimated_minutes > 0", name="task_estimate"),
+        CheckConstraint("version >= 1", name="task_version"),
+        CheckConstraint("source IN ('legacy_unknown','owner_direct')", name="task_source"),
     )
 
     description: Mapped[str] = mapped_column(Text, server_default="")
@@ -78,6 +100,30 @@ class Task(ClassifiedRecord):
     status: Mapped[str] = mapped_column(String(16), server_default="todo")
     priority: Mapped[str] = mapped_column(String(16), server_default="normal")
     due_date: Mapped[date | None]
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    estimated_minutes: Mapped[int | None]
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deferred_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    waiting_reason: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(server_default="1")
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    source: Mapped[str] = mapped_column(String(24), server_default="owner_direct")
+
+
+class TaskStatusHistory(Base):
+    __tablename__ = "task_status_history"
+    __table_args__ = (
+        CheckConstraint(f"from_status IN {TASK_STATES}", name="history_from_status"),
+        CheckConstraint(f"to_status IN {TASK_STATES}", name="history_to_status"),
+        CheckConstraint("from_status <> to_status", name="history_status_change"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"))
+    from_status: Mapped[str] = mapped_column(String(16))
+    to_status: Mapped[str] = mapped_column(String(16))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Indexable:
