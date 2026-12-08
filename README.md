@@ -8,7 +8,9 @@ A single-user workspace for turning personal notes into answers and tasks. Uploa
 
 ## Run locally
 
-From the repository root, with Docker Compose v2 and Linux containers available, run:
+From the repository root, copy [.env.example](.env.example) to `.env` and set `LIFEOS_OWNER_TOKEN` to a new random password in that file. Use a password manager or a URL-safe token generated from 32 random bytes. Keep `.env` private.
+
+With Docker Compose v2 and Linux containers available, run:
 
 ```sh
 docker compose up --build -d --wait
@@ -16,12 +18,12 @@ docker compose up --build -d --wait
 
 Open the [web app](http://127.0.0.1:8000/), the [knowledge base](http://127.0.0.1:8000/#knowledge/notes), or the [interactive API reference](http://127.0.0.1:8000/docs). Compose serves the built frontend and the API on the same loopback address. PostgreSQL runs on the internal Compose network. On startup the API applies the migrations, including the pgvector extension.
 
-**Without an API key**, you can create and link records, upload documents, and run the integration suite. **With an OpenRouter key**, you can index documents, search by meaning, generate answers with sources, and use tools in chat. This is a local application for one trusted user. Its HTTP endpoints do not require authentication.
+**Without an API key**, you can create and link records, upload documents, and run the integration suite. **With an OpenRouter key**, you can index documents, search by meaning, generate answers with sources, and use tools in chat. When the browser prompts for credentials, enter `owner` as the username and your owner token as the password. API clients can send `Authorization: Bearer <owner-token>`. Basic-authenticated writes require a same-origin browser request. Only the two health checks are public.
 
 ### Try it with a sample document
 
 1. Open [Documents](http://127.0.0.1:8000/#knowledge/documents), choose **Загрузить документ** (Upload document), and upload [garden-notes.txt](examples/garden-notes.txt). Open the saved document to read it. On a fresh install its index status is **В очереди** (pending).
-2. To enable AI features, copy [.env.example](.env.example) to `.env` if you have not already created one. Set `OPENROUTER_API_KEY` there and rerun the startup command. **The indexer sends existing and newly added notes and document text to OpenRouter for embedding.** Questions and selected passages are also sent to the provider when generating an answer.
+2. To enable AI features, set `OPENROUTER_API_KEY` there and rerun the startup command. **The indexer sends existing and newly added notes and document text to OpenRouter for embedding.** Questions and selected passages are also sent to the provider when generating an answer.
 3. Once the document shows **Доступно для поиска** (ready), open `POST /api/rag/ask` in Swagger UI and send the request below. The sample says the orchard team waters the trees **every Wednesday morning**. Inspect `sources[0].text` and open `sources[0].url` to check the answer against the uploaded file. The generated wording can vary.
 
 ```json
@@ -93,6 +95,7 @@ For example, send `{"title":"Water the apple trees","priority":"high"}` to `POST
 
 | Setting | Purpose |
 | --- | --- |
+| `LIFEOS_OWNER_TOKEN` | Required for personal API routes, API docs, and the web app. Only the API service receives it. An empty value denies access. |
 | `API_PORT` | Host port for the web app and API, default `8000`. |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Initial database settings. PostgreSQL applies them when it creates a new data volume. |
 | `OPENROUTER_API_KEY` | Enables the AI provider for both the API and the indexing worker. |
@@ -109,7 +112,25 @@ For an end-to-end example, see `test_chat_search_links_back_to_uploaded_text` in
 
 To reproduce CI locally alongside your personal instance, run these commands from the project root in a fresh shell. The example configuration supplies an empty provider key. The distinct Compose project has its own database volume.
 
-In PowerShell, set `$env:API_PORT = '0'` for this shell or, in Bash, run `export API_PORT=0`. Docker then assigns an available loopback port. The suite runs inside the API container and uses its internal port.
+Set an ephemeral owner token and request an available loopback port. The suite runs inside the API container and uses its internal port. The examples below use Python 3 on the host to generate the token.
+
+PowerShell
+
+```powershell
+$env:OPENROUTER_API_KEY = ''
+$env:API_PORT = '0'
+$env:LIFEOS_OWNER_TOKEN = python -c "from secrets import token_urlsafe; print(token_urlsafe(32))"
+```
+
+Bash
+
+```sh
+export OPENROUTER_API_KEY=
+export API_PORT=0
+export LIFEOS_OWNER_TOKEN="$(python3 -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')"
+```
+
+Then run:
 
 ```sh
 docker compose --env-file .env.example -p assistant-test up --build -d --wait

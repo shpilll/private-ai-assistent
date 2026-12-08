@@ -6,6 +6,8 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from http_helpers import owner_headers
+
 from app.db.database import Base, make_engine
 from app.db.search import IndexStore
 from app.main import app
@@ -47,7 +49,7 @@ class AgentTests(unittest.TestCase):
         with cls.engine.begin() as conn:
             conn.execute(CreateSchema(cls.schema))
             Base.metadata.create_all(conn)
-        cls.client = TestClient(app)
+        cls.client = TestClient(app, headers=owner_headers())
         cls.model = ScriptedModel()
         cls.original_state = dict(app.state._state)
         app.state.engine = cls.engine

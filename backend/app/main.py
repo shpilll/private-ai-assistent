@@ -16,6 +16,8 @@ from app.rag.providers import ProviderError
 from app.rag.wiring import open_providers
 from app.rag.routes import router as rag_router
 
+from app.security import OwnerAuthMiddleware
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +43,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.add_middleware(OwnerAuthMiddleware)
 app.include_router(router)
 app.include_router(rag_router)
 app.include_router(agent_router)

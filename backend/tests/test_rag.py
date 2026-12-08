@@ -2,12 +2,14 @@ import json
 import os
 import unittest
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from uuid import uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema
+
+from http_helpers import owner_urlopen
 
 from app.db.database import Base, make_engine
 from app.db.models import Category, Chunk, Document, Note
@@ -130,7 +132,7 @@ class DocumentHTTPTests(unittest.TestCase):
         boundary = uuid4().hex
         data = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
                 f"filename=\"file.txt\"\r\nContent-Type: text/plain\r\n\r\n").encode()
-        return urlopen(Request(self.base + path, data=data + content + f"\r\n--{boundary}--\r\n".encode(),
+        return owner_urlopen(Request(self.base + path, data=data + content + f"\r\n--{boundary}--\r\n".encode(),
                                method=method, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}),
                        timeout=10)
 
@@ -141,16 +143,16 @@ class DocumentHTTPTests(unittest.TestCase):
             identifier = json.load(response)["id"]
         path = f"/documents/{identifier}"
         try:
-            with urlopen(self.base + path + "/content") as response:
+            with owner_urlopen(self.base + path + "/content") as response:
                 self.assertEqual(response.read(), original)
             with self.upload(path, "PUT", b"replacement") as response:
                 self.assertEqual(response.status, 200)
-            with urlopen(self.base + f"/index/documents/{identifier}") as response:
+            with owner_urlopen(self.base + f"/index/documents/{identifier}") as response:
                 self.assertEqual(json.load(response)["revision"], 2)
-            with urlopen(self.base + path + "/content") as response:
+            with owner_urlopen(self.base + path + "/content") as response:
                 self.assertEqual(response.read(), b"replacement")
         finally:
-            with urlopen(Request(self.base + path, method="DELETE")) as response:
+            with owner_urlopen(Request(self.base + path, method="DELETE")) as response:
                 self.assertEqual(response.status, 204)
 
     def test_invalid_uploads(self):
@@ -161,25 +163,25 @@ class DocumentHTTPTests(unittest.TestCase):
 
     def test_change_document_category_preserves_content_revision(self):
         headers = {"Content-Type": "application/json"}
-        with urlopen(Request(self.base + "/categories", data=b'{"title":"Category test"}', headers=headers)) as r:
+        with owner_urlopen(Request(self.base + "/categories", data=b'{"title":"Category test"}', headers=headers)) as r:
             category = json.load(r)["id"]
-        self.addCleanup(lambda: urlopen(Request(f"{self.base}/categories/{category}", method="DELETE")).close())
+        self.addCleanup(lambda: owner_urlopen(Request(f"{self.base}/categories/{category}", method="DELETE")).close())
         with self.upload("/documents", "POST", b"category test") as r:
             doc = json.load(r)["id"]
         path = f"{self.base}/documents/{doc}"
-        self.addCleanup(lambda: urlopen(Request(path, method="DELETE")).close())
+        self.addCleanup(lambda: owner_urlopen(Request(path, method="DELETE")).close())
         for value in (category, None):
             data = json.dumps({"category_id": value}).encode()
-            with urlopen(Request(path, method="PATCH", headers=headers, data=data)) as r:
+            with owner_urlopen(Request(path, method="PATCH", headers=headers, data=data)) as r:
                 self.assertEqual(json.load(r)["category_id"], value)
-        with urlopen(f"{self.base}/index/documents/{doc}") as r:
+        with owner_urlopen(f"{self.base}/index/documents/{doc}") as r:
             self.assertEqual(json.load(r)["revision"], 1)
-        with urlopen(path + "/content") as r:
+        with owner_urlopen(path + "/content") as r:
             self.assertEqual(r.read(), b"category test")
 
     @unittest.skipIf(os.getenv("OPENROUTER_API_KEY"), "Only applies to unconfigured provider")
     def test_missing_provider(self):
         with self.assertRaises(HTTPError) as error:
-            urlopen(Request(self.base + "/rag/ask", data=b'{"question":"hello"}',
+            owner_urlopen(Request(self.base + "/rag/ask", data=b'{"question":"hello"}',
                             headers={"Content-Type": "application/json"}))
         self.assertEqual(error.exception.code, 503)

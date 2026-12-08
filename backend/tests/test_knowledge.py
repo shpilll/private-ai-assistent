@@ -1,7 +1,10 @@
 import json
 import unittest
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+
+from http_helpers import owner_urlopen
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -10,7 +13,7 @@ class KnowledgeTests(unittest.TestCase):
         request = Request(f"http://127.0.0.1:8000/api/{path}", data=body, method=method,
                           headers={"Content-Type": "application/json"})
         try:
-            response = urlopen(request, timeout=5)
+            response = owner_urlopen(request, timeout=5)
         except HTTPError as error:
             response = error
         with response:
@@ -26,7 +29,7 @@ class KnowledgeTests(unittest.TestCase):
 
     def remove_if_present(self, path):
         try:
-            with urlopen(Request(f"http://127.0.0.1:8000/api/{path}", method="DELETE"), timeout=5):
+            with owner_urlopen(Request(f"http://127.0.0.1:8000/api/{path}", method="DELETE"), timeout=5):
                 pass
         except HTTPError as error:
             if error.code != 404:

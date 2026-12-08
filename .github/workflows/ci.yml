@@ -11,6 +11,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Generate the test owner token
+        shell: bash
+        run: |
+          token="$(python3 -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')"
+          echo "::add-mask::$token"
+          echo "LIFEOS_OWNER_TOKEN=$token" >> "$GITHUB_ENV"
       - name: Build the web app, migrate the database, and wait for readiness
         run: docker compose --env-file .env.example up --build -d --wait
       - name: Run the test suite
