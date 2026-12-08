@@ -1,0 +1,7 @@
+# Phase 0 baseline — 2026-12-08
+
+The working branch at inspection was master at c93db29, the snapshot in the supplied static audit. The only untracked inputs were CODEX_PROMPT.md and LIFEOS_PROJECT.md. The latter embeds the glossary, agent rules, audit, ADRs and roadmap. Development uses a separate worktree.
+
+The live routing, repository commits, unrestricted legacy tool registry, saved chat turns and five Alembic revisions agree with the audit. The server serves both the SPA and docs; loopback binding alone does not authenticate callers. CRUD uses sync SQLAlchemy; notes/documents and the 1536-dimensional vector index have separate revision handling. Streaming chat uses an outer transaction and replays completed request IDs. Core changes must preserve existing record IDs and links. Future scoped writes, explicit approvals and ephemeral chat policy are separate work.
+
+On an isolated Compose project with a new named volume, random loopback port and no LLM key, the Docker build and migrations succeeded. All 26 baseline unittest cases passed. Importing FastAPI TestClient emitted an upstream Starlette/httpx deprecation warning. The test database was dumped using pg_dump -Fc, restored with pg_restore --exit-on-error into a separate new database, and the restored alembic_version was 0005_chat. The personal database was never queried. Production rollout requires its own backup and restore verification before the service starts with the new image.
