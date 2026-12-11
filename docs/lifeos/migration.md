@@ -4,12 +4,24 @@ Revision `0006_lifeos_core` runs in a PostgreSQL transaction. Existing category 
 
 ## Backup and rehearsal
 
-Use PowerShell in the deployment directory. Set `$project` to the verified source Compose project and `$backupDir` to a private, backed-up directory. Preserve the 0005 application image or checkout for rollback. Stop writers, including external database clients, before taking the final backup. Check each command's exit status before proceeding. Keep writers stopped through cutover if this dump will be the rollback point.
+Use PowerShell in the deployment directory. Set `$project` to the verified source Compose project and `$backupDir` to a private, backed-up directory. Preserve the 0005 checkout and its deployment configuration. Before building the candidate, capture the running API image under a unique rollback tag and save it alongside the database backup. Stop writers, including external database clients, before taking the final backup. Check each command's exit status before proceeding. Keep writers stopped through cutover if this dump will be the rollback point.
 
 ```powershell
 docker compose -p $project ps
-docker compose -p $project stop api indexer
 $stamp = [guid]::NewGuid().ToString('N')
+$apiContainer = docker compose -p $project ps -q api
+if ($LASTEXITCODE -ne 0 -or -not $apiContainer) { throw 'Running API container required' }
+$oldImageId = docker inspect --format '{{.Image}}' $apiContainer
+if ($LASTEXITCODE -ne 0) { throw 'Cannot identify running image' }
+$rollbackImage = "lifeos-rollback:$stamp"
+docker image tag $oldImageId $rollbackImage
+if ($LASTEXITCODE -ne 0) { throw 'Cannot preserve image' }
+$oldHead = docker run --rm --pull never --network none $rollbackImage alembic heads
+if ($LASTEXITCODE -ne 0 -or "$oldHead".Trim() -ne '0005_chat (head)') { throw 'Expected 0005 image' }
+docker image save --output (Join-Path $backupDir "lifeos-$stamp-image.tar") $rollbackImage
+if ($LASTEXITCODE -ne 0) { throw 'Image backup failed' }
+@{ image = $rollbackImage; id = $oldImageId } | ConvertTo-Json | Set-Content (Join-Path $backupDir "lifeos-$stamp-image.json")
+docker compose -p $project stop api indexer
 $dbContainer = docker compose -p $project ps -q db
 $archive = Join-Path $backupDir "lifeos-$stamp.dump"
 docker compose -p $project exec -T db sh -ec 'umask 077; pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$1"; pg_restore -l "$1" >/dev/null' sh "/tmp/$stamp.dump"
@@ -49,12 +61,27 @@ docker compose -p $project run --rm --no-deps api alembic current
 docker compose -p $project up -d --wait api indexer
 ```
 
-The downgrade refuses to discard LifeOS fields, edits and history. For rollback, stop writers again and retain the upgraded database for reconciliation of any writes since the backup. Restore the verified archive into another fresh database using the `createdb` and `pg_restore` commands above on the intended recovery server. Verify its revision and counts with the preserved 0005 application. Point that application and indexer to the recovered database before starting them. For a recovered database on the original project's DB service, use the previous checkout and image with these PowerShell commands.
+The downgrade refuses to discard LifeOS fields, edits and history. For rollback, stop writers again and retain the upgraded database for reconciliation of any writes since the backup. Restore the verified archive into another fresh database using the `createdb` and `pg_restore` commands above on the intended recovery server. Verify its revision and counts with the preserved 0005 application. For a recovered database on the original project's DB service, run the following from the preserved checkout with its deployment configuration. The explicit override selects the saved image for both services because the candidate build replaces the project's normal image tag.
 
 ```powershell
 $env:POSTGRES_DB = $copy
-docker compose -p $project run --rm --no-deps api alembic current
-docker compose -p $project up -d --no-deps --force-recreate api indexer
+$savedImage = Get-Content (Join-Path $backupDir "lifeos-$stamp-image.json") | ConvertFrom-Json
+docker image load --input (Join-Path $backupDir "lifeos-$stamp-image.tar")
+if ($LASTEXITCODE -ne 0) { throw 'Image restore failed' }
+$rollbackImage = $savedImage.image
+$actualId = docker image inspect --format '{{.Id}}' $rollbackImage
+if ($LASTEXITCODE -ne 0 -or $actualId -ne $savedImage.id) { throw 'Rollback image differs from backup' }
+$oldHead = docker run --rm --pull never --network none $rollbackImage alembic heads
+if ($LASTEXITCODE -ne 0 -or "$oldHead".Trim() -ne '0005_chat (head)') { throw 'Expected 0005 image' }
+$rollbackOverride = Join-Path $backupDir "lifeos-$stamp-compose.json"
+@{ services = @{ api = @{ image = $rollbackImage; pull_policy = 'never' }; indexer = @{ image = $rollbackImage; pull_policy = 'never' } } } | ConvertTo-Json -Depth 4 | Set-Content $rollbackOverride
+$rollbackArgs = @('-p', $project, '-f', 'compose.yaml', '-f', $rollbackOverride)
+$selectedImages = docker compose @rollbackArgs config --images
+if ($LASTEXITCODE -ne 0 -or @($selectedImages | Where-Object { $_ -eq $rollbackImage }).Count -ne 2) { throw 'Both services must select the rollback image' }
+$restoredRevision = docker compose @rollbackArgs run --rm --no-deps --pull never api alembic current
+if ($LASTEXITCODE -ne 0 -or "$restoredRevision".Trim() -ne '0005_chat (head)') { throw 'Expected restored 0005 database' }
+docker compose @rollbackArgs up -d --no-deps --no-build --pull never --force-recreate api indexer
+if ($LASTEXITCODE -ne 0) { throw 'Rollback startup failed' }
 ```
 
-Persist the verified recovered database name in the deployment environment before the next restart. Protect the backup and temporary dump files as personal data.
+Persist the verified recovered database name and use the same override and startup flags on subsequent restarts. Keep the saved image archive, image identity, override and preserved checkout with the recovery records. Protect the backup and temporary dump files as personal data.
