@@ -165,7 +165,12 @@ class DocumentHTTPTests(unittest.TestCase):
         headers = {"Content-Type": "application/json"}
         with owner_urlopen(Request(self.base + "/categories", data=b'{"title":"Category test"}', headers=headers)) as r:
             category = json.load(r)["id"]
-        self.addCleanup(lambda: owner_urlopen(Request(f"{self.base}/categories/{category}", method="DELETE")).close())
+        def delete_category():
+            target = f"{self.base}/categories/{category}"
+            with owner_urlopen(target) as current:
+                tag = current.headers["ETag"]
+            owner_urlopen(Request(target, method="DELETE", headers={"If-Match": tag})).close()
+        self.addCleanup(delete_category)
         with self.upload("/documents", "POST", b"category test") as r:
             doc = json.load(r)["id"]
         path = f"{self.base}/documents/{doc}"
