@@ -115,7 +115,7 @@ class TaskView(TaskInput):
     version: int
     created_at: datetime | None
     updated_at: datetime | None
-    source: Literal["legacy_unknown", "owner_direct"]
+    source: Literal["legacy_unknown", "owner_direct", "agent", "scheduled", "approved_proposal"]
 
 
 class TaskPatch(ClassifiedPatch, total=False):

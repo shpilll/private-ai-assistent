@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.db.database import make_engine
 from app.db.models import Task, TaskStatusHistory
+from app.policy import _issue_owner_context
 from http_helpers import owner_headers, owner_urlopen
 
 
@@ -226,10 +227,10 @@ class CoreTests(unittest.TestCase):
         self.addCleanup(engine.dispose)
         with Session(engine, expire_on_commit=False) as first, Session(engine) as second:
             cached = first.get(Project, p['id'])
-            CoreService(second, Project).update(p['id'], {'category_id': b['id']})
+            CoreService(second, Project).update(p['id'], {'category_id': b['id']}, context=_issue_owner_context())
             self.assertEqual(cached.category_id, a['id'])
             with self.assertRaises(HTTPException) as failure:
-                CoreService(first, Task).update(t['id'], {'project_id': p['id']})
+                CoreService(first, Task).update(t['id'], {'project_id': p['id']}, context=_issue_owner_context())
             self.assertEqual(failure.exception.status_code, 422)
         self.assertIsNone(self.http('GET', path)[0]['project_id'])
 
@@ -244,10 +245,10 @@ class CoreTests(unittest.TestCase):
         self.addCleanup(engine.dispose)
         with Session(engine, expire_on_commit=False) as first, Session(engine) as second:
             cached = first.get(Task, t['id'])
-            updated = CoreService(second, Task).update(t['id'], {'title': 'Updated elsewhere'})
+            updated = CoreService(second, Task).update(t['id'], {'title': 'Updated elsewhere'}, context=_issue_owner_context())
             self.assertEqual(updated.version, 2)
             self.assertEqual(cached.version, 1)
-            CoreService(first, Project).delete(p['id'], if_match=tag)
+            CoreService(first, Project).delete(p['id'], context=_issue_owner_context(), if_match=tag)
         persisted, _ = self.http('GET', path)
         self.assertIsNone(persisted['project_id'])
         self.assertEqual(persisted['version'], 3)

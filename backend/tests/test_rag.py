@@ -73,7 +73,9 @@ class RagTests(unittest.TestCase):
             self.assertLess(right.start, left.start + len(left.text))
 
     def test_search_and_source_lifecycle(self):
-        category = Records(self.session, Category).create({"title": "Цвет"})
+        category = Category(title="Цвет")
+        self.session.add(category)
+        self.session.flush()
         notes = Records(self.session, Note)
         note = notes.create({"title": "Краска", "body": "синий", "category_id": category.id})
         docs = Records(self.session, Document)

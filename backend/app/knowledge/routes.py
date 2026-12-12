@@ -4,7 +4,9 @@ from sqlalchemy.orm import Session
 from app.db import models
 from app.db.records import Records
 from app.knowledge import schemas
-from app.knowledge.service import CORE_MODELS, CoreService, resource_etag
+from app.knowledge.service import CoreService, resource_etag
+from app.policy import ExecutionContext
+from app.security import owner_execution
 
 
 def session_for_request(request: Request):
@@ -16,10 +18,10 @@ def crud_router(path, model, input_schema, output_schema, patch_schema):
     routes = APIRouter(prefix=f"/{path}", tags=[path])
 
     def repository(session: Session = Depends(session_for_request)):
-        return CoreService(session, model) if model in CORE_MODELS else Records(session, model)
+        return CoreService(session, model) if model in models.CORE_MODELS else Records(session, model)
 
     def single_if_match(request: Request, if_match: str | None = Header(None)) -> str | None:
-        if model in CORE_MODELS and len(request.headers.getlist("if-match")) > 1:
+        if model in models.CORE_MODELS and len(request.headers.getlist("if-match")) > 1:
             raise HTTPException(412, "Supply one exact strong ETag in If-Match")
         return if_match
 
@@ -29,28 +31,33 @@ def crud_router(path, model, input_schema, output_schema, patch_schema):
         return records.list(offset, limit)
 
     @routes.post("", response_model=output_schema, status_code=201)
-    def create_record(data: input_schema, records: Records = Depends(repository)):
+    def create_record(data: input_schema, context: ExecutionContext = Depends(owner_execution),
+                      records: Records = Depends(repository)):
+        if model in models.CORE_MODELS:
+            return records.create(data.model_dump(), context=context)
         return records.create(data.model_dump())
 
     @routes.get("/{record_id}", response_model=output_schema)
     def get_record(record_id: schemas.LinkId, response: Response, records: Records = Depends(repository)):
         row = records.get(record_id)
-        if model in CORE_MODELS:
+        if model in models.CORE_MODELS:
             response.headers["ETag"] = resource_etag(row)
         return row
 
     @routes.patch("/{record_id}", response_model=output_schema)
     def update_record(record_id: schemas.LinkId, data: patch_schema,
-                      if_match: str | None = Depends(single_if_match), records: Records = Depends(repository)):
-        if model in CORE_MODELS:
-            return records.update(record_id, data, if_match=if_match)
+                      if_match: str | None = Depends(single_if_match),
+                      context: ExecutionContext = Depends(owner_execution), records: Records = Depends(repository)):
+        if model in models.CORE_MODELS:
+            return records.update(record_id, data, context=context, if_match=if_match)
         return records.update(record_id, data)
 
     @routes.delete("/{record_id}", status_code=204)
     def delete_record(record_id: schemas.LinkId, if_match: str | None = Depends(single_if_match),
+                      context: ExecutionContext = Depends(owner_execution),
                       records: Records = Depends(repository)) -> Response:
-        if model in CORE_MODELS:
-            records.delete(record_id, if_match=if_match)
+        if model in models.CORE_MODELS:
+            records.delete(record_id, context=context, if_match=if_match)
         else:
             records.delete(record_id)
         return Response(status_code=204)

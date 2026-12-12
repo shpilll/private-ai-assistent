@@ -2,7 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import Indexable, Record
+from app.db.models import CORE_MODELS, Indexable, Record
 
 
 class RecordMissing(Exception):
@@ -29,12 +29,16 @@ class Records:
         return row
 
     def create(self, values: dict):
+        if issubclass(self.model, CORE_MODELS):
+            raise TypeError("Core records must be written through CoreService")
         row = self.model(**values)
         self.session.add(row)
         self._commit()
         return row
 
     def update(self, record_id: int, values: dict):
+        if issubclass(self.model, CORE_MODELS):
+            raise TypeError("Core records must be written through CoreService")
         row = self.get(record_id, lock=True)
         if isinstance(row, Indexable) and "body" in values and values["body"] != row.body:
             row.invalidate()
@@ -44,6 +48,8 @@ class Records:
         return row
 
     def delete(self, record_id: int):
+        if issubclass(self.model, CORE_MODELS):
+            raise TypeError("Core records must be written through CoreService")
         self.session.delete(self.get(record_id, lock=True))
         self._commit()
 

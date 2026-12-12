@@ -5,15 +5,14 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from http_helpers import owner_headers
 
-from app.db.confirmations import propose_deletion
 from app.db.database import Base, make_engine
-from app.db.models import ChatTurn, PendingDeletion
+from app.db.models import ChatTurn, PendingDeletion, Task
 from app.db.search import IndexStore
 from app.main import app
 from app.rag.chunks import index_profile
@@ -195,13 +194,23 @@ class AgentTests(unittest.TestCase):
             self.assertIn("error", event)
             self.assertNotIn("result", event)
 
+    def legacy_deletion(self, db, task_id):
+        # Represent a confirmation created before the model lost its write tools.
+        task, version = db.execute(select(Task, literal_column("xmin::text")).where(Task.id == task_id)).one()
+        row = PendingDeletion(id=uuid4(), task_id=task_id, version=version,
+                              expires_at=datetime.now(timezone.utc) + timedelta(minutes=10))
+        db.add(row)
+        db.commit()
+        return {"id": str(row.id), "task_id": task_id, "title": task.title,
+                "expires_at": row.expires_at.isoformat()}
+
     def test_legacy_deletion_decision_requires_owner_and_current_task(self):
         task = self.client.post("/api/tasks", json={"title": "Удалить"}).json()
         path = f"/api/tasks/{task['id']}"
 
         def legacy_action(*, expired=False):
             with Session(self.engine) as db:
-                action = propose_deletion(db, task["id"])
+                action = self.legacy_deletion(db, task["id"])
                 if expired:
                     row = db.get(PendingDeletion, UUID(action["id"]))
                     row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
@@ -274,7 +283,7 @@ class AgentTests(unittest.TestCase):
         task = self.client.post("/api/tasks", json={"title": "Сохранённая задача"}).json()
         chat_id = UUID(path.rsplit("/", 1)[-1])
         with Session(self.engine) as db:
-            action = propose_deletion(db, task["id"])
+            action = self.legacy_deletion(db, task["id"])
             result = {"answer": "Готовый ответ",
                       "tools": [{"name": "delete_task", "result": action}],
                       "confirmations": [action]}

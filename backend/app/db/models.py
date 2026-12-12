@@ -82,6 +82,7 @@ class Goal(ClassifiedRecord):
 
 
 TASK_STATES = "('inbox','todo','in_progress','waiting','deferred','done','cancelled')"
+TASK_SOURCES = "('legacy_unknown','owner_direct','agent','scheduled','approved_proposal')"
 
 
 class Task(ClassifiedRecord):
@@ -91,7 +92,7 @@ class Task(ClassifiedRecord):
         CheckConstraint("priority IN ('critical','high','normal','low')", name="task_priority"),
         CheckConstraint("estimated_minutes > 0", name="task_estimate"),
         CheckConstraint("version >= 1", name="task_version"),
-        CheckConstraint("source IN ('legacy_unknown','owner_direct')", name="task_source"),
+        CheckConstraint(f"source IN {TASK_SOURCES}", name="task_source"),
     )
 
     description: Mapped[str] = mapped_column(Text, server_default="")
@@ -109,6 +110,23 @@ class Task(ClassifiedRecord):
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), server_default=func.now())
     source: Mapped[str] = mapped_column(String(24), server_default="owner_direct")
+
+
+CORE_MODELS = (Category, Goal, Project, Task)
+
+
+class OperationAudit(Base):
+    __tablename__ = "operation_audit"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    request_id: Mapped[UUID]
+    origin: Mapped[str] = mapped_column(String(16))
+    actor_class: Mapped[str] = mapped_column(String(24))
+    operation: Mapped[str] = mapped_column(String(24))
+    object_type: Mapped[str] = mapped_column(String(16))
+    object_id: Mapped[int]
+    result: Mapped[str] = mapped_column(String(16))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class TaskStatusHistory(Base):
