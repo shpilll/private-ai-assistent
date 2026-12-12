@@ -4,7 +4,20 @@ Revision `0006_lifeos_core` runs in a PostgreSQL transaction. Existing category 
 
 ## Backup and rehearsal
 
-Use PowerShell in the deployment directory. Set `$project` to the verified source Compose project and `$backupDir` to a private, backed-up directory. Preserve the 0005 checkout and its deployment configuration. Before building the candidate, capture the running API image under a unique rollback tag and save it alongside the database backup. Stop writers, including external database clients, before taking the final backup. Check each command's exit status before proceeding. Keep writers stopped through cutover if this dump will be the rollback point.
+Use PowerShell in the deployment directory. Set `$project` to the verified source Compose project and `$backupDir` to a private, backed-up directory. Preserve the 0005 checkout and its deployment configuration.
+
+Before stopping any writers, use a password manager to create and store a new URL-safe owner token from 32 random bytes. Set `LIFEOS_OWNER_TOKEN` in the deployment's existing `.env` using a private editor. If the deployment has no `.env`, create a private one and retain the existing deployment settings. Keep the token out of command history, URLs and logs. Use the LifeOS candidate `compose.yaml` for the following preflight while the 0005 services are still running. In this PowerShell session, clear any shell override so Compose uses the deployment `.env`. The resolved configuration stays in memory because it contains secrets.
+
+```powershell
+Remove-Item Env:LIFEOS_OWNER_TOKEN -ErrorAction SilentlyContinue
+$resolvedConfig = docker compose -p $project config --format json
+if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the LifeOS Compose configuration' }
+$hasOwnerToken = -not [string]::IsNullOrWhiteSpace(($resolvedConfig | ConvertFrom-Json).services.api.environment.LIFEOS_OWNER_TOKEN)
+Remove-Variable resolvedConfig
+if (-not $hasOwnerToken) { throw 'Set LIFEOS_OWNER_TOKEN in the deployment .env before continuing' }
+```
+
+Before building the candidate, capture the running API image under a unique rollback tag and save it alongside the database backup. Stop writers, including external database clients, before taking the final backup. Check each command's exit status before proceeding. Keep writers stopped through cutover if this dump will be the rollback point.
 
 ```powershell
 docker compose -p $project ps
@@ -60,6 +73,18 @@ docker compose -p $project run --rm --no-deps api alembic upgrade 0006_lifeos_co
 docker compose -p $project run --rm --no-deps api alembic current
 docker compose -p $project up -d --wait api indexer
 ```
+
+After startup, verify that the categories endpoint rejects a request without credentials with HTTP 401.
+
+```powershell
+$apiAddress = docker compose -p $project port api 8000
+if ($LASTEXITCODE -ne 0 -or -not $apiAddress) { throw 'Cannot locate the published API port' }
+$categoriesUrl = "http://$apiAddress/api/categories"
+$anonymousStatus = curl.exe --disable --noproxy '*' --silent --show-error --output NUL --write-out '%{http_code}' $categoriesUrl
+if ($LASTEXITCODE -ne 0 -or $anonymousStatus -ne '401') { throw 'Expected HTTP 401 for a request without owner credentials' }
+```
+
+Open the address in `$categoriesUrl` in a private browser window. At the sign-in prompt, enter `owner` as the username and the token from the deployment `.env` as the password. Verify the category list loads before you resume external writers.
 
 The downgrade refuses to discard LifeOS fields, edits and history. For rollback, stop writers again and retain the upgraded database for reconciliation of any writes since the backup. Restore the verified archive into another fresh database using the `createdb` and `pg_restore` commands above on the intended recovery server. Verify its revision and counts with the preserved 0005 application. For a recovered database on the original project's DB service, run the following from the preserved checkout with its deployment configuration. The explicit override selects the saved image for both services because the candidate build replaces the project's normal image tag.
 
