@@ -93,22 +93,50 @@ class AgentTests(unittest.TestCase):
         return [json.loads(line) for line in reply.iter_lines()]
 
     def test_agent_and_chat_advertise_only_read_tools(self):
-        task = self.client.post("/api/tasks", json={"title": "Посадить", "due_date": "2027-04-15"}).json()
-        project = self.client.post("/api/projects", json={"title": "Сад"}).json()
+        area = self.client.post("/api/categories", json={"title": "Private area"}).json()
+        goal = self.client.post("/api/goals", json={"title": "Private goal", "category_id": area["id"]}).json()
+        project = self.client.post("/api/projects", json={
+            "title": "Сад", "description": "Private project description", "status": "active",
+            "category_id": area["id"], "goal_id": goal["id"],
+        }).json()
+        task = self.client.post("/api/tasks", json={
+            "title": "Посадить", "status": "waiting", "due_date": "2027-04-15",
+            "due_at": "2027-04-16T10:00:00Z", "description": "Private task description",
+            "waiting_reason": "Private waiting reason", "estimated_minutes": 45,
+            "project_id": project["id"], "priority": "high",
+        }).json()
+        self.assertEqual(task["waiting_reason"], "Private waiting reason")
+        self.assertEqual(project["description"], "Private project description")
         reading = calls(("get_tasks", {}), ("get_projects", {}), ("search_knowledge", {"question": "?"}))
         names = {"get_tasks", "get_projects", "search_knowledge"}
+        expected = (
+            {key: task[key] for key in ("id", "title", "status", "due_date", "due_at")},
+            {key: project[key] for key in ("id", "title", "status")},
+        )
+
+        def verify_model_records():
+            messages = [m for m in self.model.last_messages if m["role"] == "tool"]
+            self.assertEqual(len(messages), 3)
+            for name, message, record in zip(("get_tasks", "get_projects"), messages, expected):
+                with self.subTest(tool=name):
+                    records = json.loads(message["content"])["result"]
+                    actual, = [r for r in records if r["id"] == record["id"]]
+                    self.assertEqual(actual.keys(), record.keys())
+                    self.assertEqual(actual, record)
 
         result = self.turn(reading)
         self.assertEqual(self.model.tool_names, names)
+        verify_model_records()
         tasks, projects, matches = [event["result"] for event in result["tools"]]
-        self.assertIn(task, tasks)
-        self.assertIn(project, projects)
+        self.assertIn(expected[0], tasks)
+        self.assertIn(expected[1], projects)
         self.assertEqual(matches, [])
         self.assertEqual(result["confirmations"], [])
 
         self.model.steps = [reading, {"content": "Ответ готов"}]
         events = self.send(self.new_chat(), "Покажи задачи и проекты")
         self.assertEqual(self.model.tool_names, names)
+        verify_model_records()
         self.assertEqual([e["type"] for e in events], ["tool", "tool", "tool", "delta", "delta", "done"])
         self.assertEqual(events[-1]["data"]["tools"], result["tools"])
 

@@ -19,6 +19,8 @@ All core DELETE requests, every goal PATCH, and category PATCH containing strate
 
 GET is read-only and does not approve anything. A missing header returns 428. Stale, weak, wildcard, multi-value, malformed, or another record's tag returns 412. A missing resource returns 404. Failed operations do not mutate data. Clients must not automatically fetch and replay tags to bypass the owner decision. This intentionally changes older clients that delete or edit goals without confirmation.
 
+The legacy web editor loads the current item when you open it. Saving a goal or confirming a core deletion uses that item's ETag. If the record changes before you act, close and reopen the editor to review the current record and decide again.
+
 ## Shared application interface
 
 `CoreService(session, Model)` supports `list(offset, limit)`, `get(id)`, `create(values)`, `update(id, values, if_match=None)`, and `delete(id, if_match=None)`. Supported models are Category, Goal, Project, Task. Input validation is shared with HTTP schemas. `resource_etag(row)` constructs the validator for an item read. Mutations commit one transaction; failed mutations roll back. Adapters must not pass owner authorization implicitly or synthesize confirmations.

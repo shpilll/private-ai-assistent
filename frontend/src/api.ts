@@ -6,18 +6,34 @@ export type Turn = {
   tools: { name: string; result?: unknown; error?: unknown }[];
 };
 
-export async function api<T>(path: string, body?: object, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
-  const multipart = body instanceof FormData;
-  const response = await fetch(path, {
-    method, headers: body && !multipart ? { 'Content-Type': 'application/json' } : undefined,
-    body: multipart ? body : JSON.stringify(body)
-  });
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
+async function fetchApi(path: string, options: RequestInit): Promise<Response> {
+  const response = await fetch(path, options);
   if (!response.ok) {
     const detail = (await response.json().catch(() => ({}))).detail;
-    throw new Error(typeof detail === 'string' ? detail : `Ошибка запроса (${response.status})`);
+    throw new ApiError(typeof detail === 'string' ? detail : `Ошибка запроса (${response.status})`, response.status);
   }
+  return response;
+}
+
+export async function api<T>(path: string, body?: object, method = body === undefined ? 'GET' : 'POST', etag?: string): Promise<T> {
+  const multipart = body instanceof FormData;
+  const headers = new Headers();
+  if (body && !multipart) headers.set('Content-Type', 'application/json');
+  if (etag) headers.set('If-Match', etag);
+  const response = await fetchApi(path, {method, headers, body: multipart ? body : JSON.stringify(body)});
   if (response.status === 204) return undefined as T;
   return response.json();
+}
+
+export async function readVersioned<T>(path: string): Promise<{entry: T; etag: string}> {
+  const response = await fetchApi(path, {cache: 'no-store'});
+  const etag = response.headers.get('ETag');
+  if (!etag) throw new Error('Не удалось получить версию записи. Откройте запись снова.');
+  return {entry: await response.json(), etag};
 }
 
 export async function sendTurn(id: string, requestId: string, message: string,

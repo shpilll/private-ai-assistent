@@ -5,11 +5,12 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.db.database import make_engine
 from app.db.models import Task, TaskStatusHistory
-from http_helpers import owner_urlopen
+from http_helpers import owner_headers, owner_urlopen
 
 
 class CoreTests(unittest.TestCase):
@@ -97,6 +98,17 @@ class CoreTests(unittest.TestCase):
         for kind in ('categories', 'projects', 'tasks'):
             target, _ = self.create(kind)
             self.http('DELETE', target, expected=428)
+
+    def test_confirmation_rejects_duplicate_if_match_header_fields(self):
+        with httpx.Client(base_url='http://127.0.0.1:8000/api/') as client:
+            for method, data in [('PATCH', {'title': 'Changed'}), ('DELETE', None)]:
+                with self.subTest(method=method):
+                    path, goal = self.create('goals')
+                    _, tag = self.http('GET', path)
+                    headers = [*owner_headers().items(), ('If-Match', tag), ('If-Match', tag)]
+                    response = client.request(method, path, headers=headers, json=data)
+                    self.assertEqual(response.status_code, 412, response.text)
+                    self.assertEqual(self.http('GET', path), (goal, tag))
 
     def test_validation_and_exact_time(self):
         task, _ = self.create('tasks')

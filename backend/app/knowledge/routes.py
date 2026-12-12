@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.db import models
@@ -18,6 +18,11 @@ def crud_router(path, model, input_schema, output_schema, patch_schema):
     def repository(session: Session = Depends(session_for_request)):
         return CoreService(session, model) if model in CORE_MODELS else Records(session, model)
 
+    def single_if_match(request: Request, if_match: str | None = Header(None)) -> str | None:
+        if model in CORE_MODELS and len(request.headers.getlist("if-match")) > 1:
+            raise HTTPException(412, "Supply one exact strong ETag in If-Match")
+        return if_match
+
     @routes.get("", response_model=list[output_schema])
     def list_records(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
                      records: Records = Depends(repository)):
@@ -36,13 +41,13 @@ def crud_router(path, model, input_schema, output_schema, patch_schema):
 
     @routes.patch("/{record_id}", response_model=output_schema)
     def update_record(record_id: schemas.LinkId, data: patch_schema,
-                      if_match: str | None = Header(None), records: Records = Depends(repository)):
+                      if_match: str | None = Depends(single_if_match), records: Records = Depends(repository)):
         if model in CORE_MODELS:
             return records.update(record_id, data, if_match=if_match)
         return records.update(record_id, data)
 
     @routes.delete("/{record_id}", status_code=204)
-    def delete_record(record_id: schemas.LinkId, if_match: str | None = Header(None),
+    def delete_record(record_id: schemas.LinkId, if_match: str | None = Depends(single_if_match),
                       records: Records = Depends(repository)) -> Response:
         if model in CORE_MODELS:
             records.delete(record_id, if_match=if_match)

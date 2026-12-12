@@ -19,6 +19,12 @@ class OwnerBoundaryTests(unittest.TestCase):
         self.addCleanup(self.http.close)
         self.bearer = {"Authorization": f"Bearer {self.token}"}
 
+    def delete_task(self, path):
+        read = self.http.get(path, headers=self.bearer)
+        self.assertEqual(read.status_code, 200)
+        deleted = self.http.delete(path, headers={**self.bearer, "If-Match": read.headers["ETag"]})
+        self.assertEqual(deleted.status_code, 204)
+
     def test_personal_routes_docs_and_static_require_owner(self):
         assets = ["/" + path.relative_to("static").as_posix()
                   for path in Path("static/assets").glob("*") if path.is_file()]
@@ -80,7 +86,7 @@ class OwnerBoundaryTests(unittest.TestCase):
                                   json={"title": "Auth test"})
         self.assertEqual(response.status_code, 201)
         path = f"/api/tasks/{response.json()['id']}"
-        self.addCleanup(self.http.delete, path, headers=self.bearer)
+        self.addCleanup(self.delete_task, path)
         self.assertEqual(self.http.get(path, headers=self.bearer).json()["title"], "Auth test")
         edited = self.http.patch(path, auth=basic, json={"title": "Edited"},
                                  headers={"Origin": str(self.http.base_url).rstrip("/")})
@@ -90,7 +96,7 @@ class OwnerBoundaryTests(unittest.TestCase):
         created = self.http.post("/api/tasks", headers=self.bearer, json={"title": "Origin test"})
         self.assertEqual(created.status_code, 201)
         path = f"/api/tasks/{created.json()['id']}"
-        self.addCleanup(self.http.delete, path, headers=self.bearer)
+        self.addCleanup(self.delete_task, path)
         basic = ("owner", self.token)
         for headers in [
             {},

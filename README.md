@@ -1,12 +1,16 @@
 # Personal AI Assistant
 
-A single-user workspace for turning personal notes into answers and tasks. Upload a text file, ask a question about it, and follow the answer back to the passage it came from. The chat can list tasks and projects and search the knowledge base. Use the direct owner API for edits that require confirmation.
+A single-user workspace for turning personal notes into answers and tasks. Upload a text file, ask a question about it, and follow the answer back to the passage it came from. The chat can list tasks and projects and search the knowledge base. Use the owner web app or API to edit records.
 
 **Stack:** Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL 16 with pgvector, React, TypeScript, and Docker Compose. The web interface is in Russian. You can ask questions in English.
 
 ![The knowledge base editor showing a garden note and its search index status](frontend/knowledge-preview.jpg)
 
 ## Run locally
+
+**Upgrading an existing installation?** Follow the [backup and upgrade runbook](docs/lifeos/migration.md) before building the image or starting the stack. Preserve the running API image and back up the database, then rehearse the upgrade on an isolated restore. The API applies migrations automatically at startup.
+
+### Fresh install
 
 From the repository root, copy [.env.example](.env.example) to `.env` and set `LIFEOS_OWNER_TOKEN` to a new random password in that file. Use a password manager or a URL-safe token generated from 32 random bytes. Keep `.env` private.
 
@@ -36,7 +40,7 @@ Open the [web app](http://127.0.0.1:8000/), the [knowledge base](http://127.0.0.
 
 Open [Tasks](http://127.0.0.1:8000/#knowledge/tasks) to create a high-priority task called *Water the apple trees*. Then open [Chat](http://127.0.0.1:8000/) and ask *Show my tasks with their due dates*.
 
-Press Enter to send a message or Shift + Enter to add a line. New messages and replies appear in the current view and disappear when you reload or reopen the conversation. The sidebar still lists conversation records, and any turns saved before this release remain available.
+Press Enter to send a message or Shift + Enter to add a line. New messages and replies appear in the current view and disappear when you reload or reopen the conversation. Resolving a legacy deletion request also reloads the conversation, so it clears new messages from the view. The sidebar still lists conversation records, and any turns saved before this release remain available.
 
 <details>
 <summary>Historical chat screenshot</summary>
@@ -73,7 +77,7 @@ flowchart LR
 | Legacy replay and decisions | Previously saved turns remain readable. Send the original message and `request_id` to replay a saved turn without calling the model. An owner may still resolve an existing legacy task deletion request. It expires ten minutes after creation, and approval checks the task version. |
 | Separate provider interfaces | Embeddings, answer generation, and tool calling have separate Python protocols. A different chat adapter can reuse the existing embeddings. The index profile includes the embedding provider, model, dimensions, and chunking version. |
 
-The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The streaming model can receive up to eight previously saved turns from the selected conversation, with text length limits. New turns are independent of one another. The configured AI provider still receives the current prompt and any relevant tool results. See [the owner core API](docs/lifeos/core.md) for confirmation requirements on direct operations.
+The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The streaming model can receive up to eight previously saved turns from the selected conversation, with text length limits. New turns are independent of one another. The configured AI provider receives the current prompt and relevant tool results. Task results carry IDs, titles, statuses and deadlines. Project results carry IDs, titles and statuses. See [the owner core API](docs/lifeos/core.md) for confirmation requirements on direct operations.
 
 ## API guide
 

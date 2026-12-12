@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.engine import Engine
@@ -23,6 +24,25 @@ class Page(BaseModel):
 
 class Search(SearchQuery):
     model_config = ConfigDict(extra="forbid")
+
+
+# Model tool results are a separate allowlist from the owner HTTP responses.
+class TaskSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    status: schemas.TaskStatus
+    due_date: date | None
+    due_at: datetime | None
+
+
+class ProjectSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+    status: schemas.ProgressStatus
 
 
 @dataclass
@@ -49,6 +69,6 @@ def registry(engine: Engine, embeddings: Embeddings):
     return {
         "search_knowledge": Tool("Search indexed notes and documents for relevant passages and URLs.",
                                  Search, lambda a: retrieve(index, embeddings, a)),
-        "get_tasks": Tool("List tasks with IDs, status and due dates.", Page, listing(models.Task, schemas.TaskView)),
-        "get_projects": Tool("List projects with IDs.", Page, listing(models.Project, schemas.ProjectView)),
+        "get_tasks": Tool("List task IDs, titles, statuses and deadlines.", Page, listing(models.Task, TaskSummary)),
+        "get_projects": Tool("List project IDs, titles and statuses.", Page, listing(models.Project, ProjectSummary)),
     }

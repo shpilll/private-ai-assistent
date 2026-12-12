@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {api} from '../api';
+import {api, ApiError, readVersioned} from '../api';
 import {IndexState} from './IndexState';
 import {errorText, fileData, listEntries, priorities, sections, statuses, type Entry, type Kind, type LinkKind} from './records';
 
@@ -9,12 +9,14 @@ const linkFields = [
   ['categories','category_id','Категория'], ['projects','project_id','Проект'], ['goals','goal_id','Цель']
 ] as const;
 
-export function Editor({kind, row, close, saved, removed}: Props) {
+export function Editor({kind, row: selected, close, saved, removed}: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [draft, setDraft] = useState<Partial<Entry>>(row ?? {title:'', status:'todo', priority:'normal'});
+  const [snapshot, setSnapshot] = useState<{entry: Entry; etag: string} | null>(null);
+  const [draft, setDraft] = useState<Partial<Entry>>(selected ?? {title:'', status:'todo', priority:'normal'});
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [stale, setStale] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [links, setLinks] = useState<Partial<Record<LinkKind, Entry[]>>>({});
   const [linkError, setLinkError] = useState('');
@@ -23,16 +25,30 @@ export function Editor({kind, row, close, saved, removed}: Props) {
   const isDoc = kind === 'documents';
   const isNote = kind === 'notes';
   const isTask = kind === 'tasks';
+  const needsSnapshot = Boolean(selected && !isDoc && !isNote);
+  const ready = !needsSnapshot || snapshot !== null;
+  const row = snapshot?.entry ?? selected;
   const hasDescription = isTask || kind === 'goals' || kind === 'projects';
   const applicable = linkFields.filter(([key]) =>
     key === 'categories' ? kind !== 'categories' : key === 'projects' ? isTask || isNote : isTask);
-  const endpoint = '/api/' + kind + (row ? '/' + row.id : '');
+  const endpoint = '/api/' + kind + (selected ? '/' + selected.id : '');
   const waiting = applicable.some(([key]) => !links[key]);
   useEffect(() => {
     const el = dialog.current!;
     el.showModal();
     return () => el.close();
   }, []);
+  useEffect(() => {
+    if (!needsSnapshot) return;
+    let active = true;
+    readVersioned<Entry>(endpoint).then(result => {
+      if (active) {
+        setDraft(result.entry);
+        setSnapshot(result);
+      }
+    }).catch(e => {if (active) setError(errorText(e));});
+    return () => {active = false;};
+  }, [endpoint, needsSnapshot]);
   useEffect(() => {
     let active = true;
     setLinkError('');
@@ -45,9 +61,18 @@ export function Editor({kind, row, close, saved, removed}: Props) {
   function change<K extends keyof Entry>(key:K, value:Entry[K]) {
     setDraft(old => ({...old, [key]:value}));
   }
+  function reportMutationError(e: unknown, confirmed: boolean) {
+    if (confirmed && e instanceof ApiError && e.status === 412) {
+      setStale(true);
+      setError('Запись изменилась. Закройте окно, откройте запись снова и повторите действие.');
+    } else {
+      setError(errorText(e));
+    }
+  }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || stale || !ready) return;
+    const etag = kind === 'goals' ? snapshot?.etag : undefined;
     setBusy(true); setError('');
     try {
       let result: Entry;
@@ -66,27 +91,27 @@ export function Editor({kind, row, close, saved, removed}: Props) {
         if (row && !isDoc) {
           for (const key of Object.keys(values)) if (row[key as keyof Entry] === values[key]) delete values[key];
         }
-        result = await api<Entry>(endpoint, values, row ? 'PATCH' : 'POST');
+        result = await api<Entry>(endpoint, values, row ? 'PATCH' : 'POST', etag);
       }
       saved(result);
-    } catch (e) {setError(errorText(e));}
+    } catch (e) {reportMutationError(e, Boolean(etag));}
     finally {setBusy(false);}
   }
   async function erase() {
-    if (!row || busy) return;
+    if (!row || busy || stale || !ready) return;
     setBusy(true); setError('');
-    try {await api(endpoint, undefined, 'DELETE'); removed(row.id);}
-    catch (e) {setError(errorText(e));}
+    try {await api(endpoint, undefined, 'DELETE', snapshot?.etag); removed(row.id);}
+    catch (e) {reportMutationError(e, needsSnapshot);}
     finally {setBusy(false);}
   }
-  const name = row?.title ?? sections[kind][1];
+  const name = ready ? row?.title ?? sections[kind][1] : sections[kind][0];
   return <dialog ref={dialog} className="entry-dialog" aria-labelledby="editor-title"
     onCancel={e => {e.preventDefault(); if (!busy) close();}}>
     <div className="dialog-head"><h2 id="editor-title">{confirm ? 'Удалить запись?' : name}</h2>
       <button type="button" disabled={busy} onClick={close} aria-label="Закрыть">×</button></div>
-    {confirm ? <div className="delete-box"><p>«{row?.title}» будет удалена из базы знаний.</p>
+    {!ready ? (!error && <p role="status">Загрузка…</p>) : confirm ? <div className="delete-box"><p>«{row?.title}» будет удалена из базы знаний.</p>
       <div className="actions"><button disabled={busy} onClick={() => setConfirm(false)}>Отмена</button>
-      <button className="danger" disabled={busy} onClick={erase}>Подтвердить удаление</button></div></div>
+      <button className="danger" disabled={busy || stale} onClick={erase}>Подтвердить удаление</button></div></div>
     : <form className="entry-form" onSubmit={submit}><fieldset disabled={busy}>
       {isDoc && row && <div className="doc-tools">
         <a target="_blank" rel="noreferrer" href={endpoint+'/content'}>Открыть текст ↗</a>
@@ -113,8 +138,8 @@ export function Editor({kind, row, close, saved, removed}: Props) {
         </select></label>)}</div>}
       {linkError && <div role="alert">{linkError} <button type="button" onClick={() => setReload(n => n+1)}>Повторить</button></div>}
       {row && (isNote || isDoc) && <IndexState path={`/api/index/${kind}/${row.id}`} revision={row.id}/>}
-      <div className="actions">{row && <button className="remove" type="button" onClick={() => setConfirm(true)}>Удалить</button>}
-        <button type="button" onClick={close}>Отмена</button><button className="primary" disabled={!replaceMode && waiting}>
+      <div className="actions">{row && <button className="remove" type="button" disabled={stale} onClick={() => setConfirm(true)}>Удалить</button>}
+        <button type="button" onClick={close}>Отмена</button><button className="primary" disabled={stale || (!replaceMode && waiting)}>
         {busy ? 'Сохранение…' : replaceMode ? 'Сохранить замену' : isDoc && !row ? 'Загрузить' : 'Сохранить'}</button></div>
     </fieldset></form>}
     {error && <div className="error" role="alert">{error}</div>}
