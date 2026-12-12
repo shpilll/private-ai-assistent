@@ -11,7 +11,6 @@ from app.agent.service import agent_events
 from app.agent.tools import registry
 from app.db.chat import ChatStore
 from app.db.records import RecordMissing
-from app.db.search import IndexStore
 from app.knowledge.routes import session_for_request
 from app.rag.providers import ProviderError
 
@@ -44,24 +43,28 @@ def line(kind, data):
 
 def stream_turn(engine, ai, chat_id, data):
     try:
-        with engine.begin() as conn, Session(conn, join_transaction_mode="create_savepoint",
-                                             expire_on_commit=False) as db:
+        with Session(engine) as db:
             store = ChatStore(db)
-            chat = store.get(chat_id, lock=True)
+            store.get(chat_id)
             previous = store.replay(chat_id, data.request_id)
-            if previous:
+            replay = None
+            if previous is not None:
                 if previous.prompt != data.message:
                     raise ValueError("Этот запрос уже использован для другого сообщения.")
-                turn = store.view(previous)
+                replay = store.view(previous)
             else:
-                tools = registry(db, IndexStore(engine), ai.embeddings)
-                for kind, value in agent_events(data.message, ai.tool_caller, tools, store.context(chat_id), stream=True):
-                    if kind == "result":
-                        turn = store.save(chat, data.request_id, data.message, value)
-                    else:
-                        yield line(kind, value)
-                db.commit()
-        yield line("done", turn)
+                context = store.context(chat_id)
+        if replay is not None:
+            yield line("done", replay)
+            return
+
+        tools = registry(engine, ai.embeddings)
+        for kind, value in agent_events(data.message, ai.tool_caller, tools, context, stream=True):
+            if kind == "result":
+                turn = {"request_id": str(data.request_id), "prompt": data.message, **value}
+                yield line("done", turn)
+            else:
+                yield line(kind, value)
     except RecordMissing:
         yield line("error", "Диалог не найден.")
     except (ProviderError, ValueError) as exc:
@@ -80,8 +83,7 @@ def stream_turn(engine, ai, chat_id, data):
     }},
 )
 def message(chat_id: UUID, data: ChatRequest, request: Request):
-    """Stream text deltas and tool names. Retry with the same message and request ID
-    to recover a committed turn without running its tools twice."""
+    """Stream a transient read-only reply or replay a matching stored legacy turn."""
     events = stream_turn(request.app.state.engine, request.app.state.ai, chat_id, data)
     return StreamingResponse(events, media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

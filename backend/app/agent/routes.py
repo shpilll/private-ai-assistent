@@ -8,7 +8,6 @@ from sqlalchemy.orm import Session
 from app.agent.service import run_agent
 from app.agent.tools import registry
 from app.db.confirmations import ConfirmationConflict, decide_deletion
-from app.db.search import IndexStore
 from app.knowledge.routes import session_for_request
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
@@ -25,14 +24,8 @@ class Decision(BaseModel):
 @router.post("/run")
 def run(data: AgentRequest, request: Request):
     providers = request.app.state.ai
-    engine = request.app.state.engine
-    # CRUD commits release savepoints. Publish the complete turn only after the final answer.
-    with engine.begin() as conn, Session(conn, join_transaction_mode="create_savepoint",
-                                         expire_on_commit=False) as db:
-        tools = registry(db, IndexStore(engine), providers.embeddings)
-        result = run_agent(data.message, providers.tool_caller, tools)
-        db.commit()
-        return result
+    tools = registry(request.app.state.engine, providers.embeddings)
+    return run_agent(data.message, providers.tool_caller, tools)
 
 
 @router.post("/confirmations/{action_id}")

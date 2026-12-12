@@ -1,6 +1,6 @@
 # Personal AI Assistant
 
-A single-user workspace for turning personal notes into answers and tasks. Upload a text file, ask a question about it, and follow the answer back to the passage it came from. The chat can also create tasks, update goals, and save new notes in the same PostgreSQL database.
+A single-user workspace for turning personal notes into answers and tasks. Upload a text file, ask a question about it, and follow the answer back to the passage it came from. The chat can list tasks and projects and search the knowledge base. Use the direct owner API for edits that require confirmation.
 
 **Stack:** Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL 16 with pgvector, React, TypeScript, and Docker Compose. The web interface is in Russian. You can ask questions in English.
 
@@ -34,12 +34,12 @@ Open the [web app](http://127.0.0.1:8000/), the [knowledge base](http://127.0.0.
 }
 ```
 
-To try an action, open [Chat](http://127.0.0.1:8000/) and send *Create a high-priority task called Water the apple trees*. Look for it in [Tasks](http://127.0.0.1:8000/#knowledge/tasks). Asking the agent to delete a task opens a separate confirmation showing its title.
+Open [Tasks](http://127.0.0.1:8000/#knowledge/tasks) to create a high-priority task called *Water the apple trees*. Then open [Chat](http://127.0.0.1:8000/) and ask *Show my tasks with their due dates*.
 
-Press Enter to send a message or Shift + Enter to add a line. The sidebar keeps previous conversations, and reloading the page restores the last one you selected.
+Press Enter to send a message or Shift + Enter to add a line. New messages and replies appear in the current view and disappear when you reload or reopen the conversation. The sidebar still lists conversation records, and any turns saved before this release remain available.
 
 <details>
-<summary>Chat screenshot</summary>
+<summary>Historical chat screenshot</summary>
 
 ![A chat in Russian recalling the project name from the previous turn](frontend/chat-preview.jpg)
 
@@ -69,11 +69,11 @@ flowchart LR
 | Design decision | Behavior to look for |
 | --- | --- |
 | Revision-aware indexing | Editing a note or replacing a file immediately excludes its old passages from search. The worker embeds overlapping chunks in batches, then checks the source revision before replacing its vectors in one transaction. Each hit carries a character offset and source URL. |
-| Transactional chat turns | The backend locks the conversation and commits tool mutations with the completed reply. A client that loses the stream can retry the same message with the same `request_id`. It receives the committed turn or retries after rollback. |
-| Confirmed deletion | The model can propose deleting a task. The user confirms through a separate endpoint. The confirmation expires after ten minutes and checks the task version, so an edit invalidates the original proposal. |
+| Read-only turns | New chat and agent turns expose `get_tasks`, `get_projects`, and `search_knowledge`. The app streams or returns the result without saving or indexing the prompt, reply, or tool results. The chat creation endpoint still saves an empty conversation record. |
+| Legacy replay and decisions | Previously saved turns remain readable. Send the original message and `request_id` to replay a saved turn without calling the model. An owner may still resolve an existing legacy task deletion request. It expires ten minutes after creation, and approval checks the task version. |
 | Separate provider interfaces | Embeddings, answer generation, and tool calling have separate Python protocols. A different chat adapter can reuse the existing embeddings. The index profile includes the embedding provider, model, dimensions, and chunking version. |
 
-The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The model receives at most eight previous turns, with text length limits.
+The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The streaming model can receive up to eight previously saved turns from the selected conversation, with text length limits. New turns are independent of one another. The configured AI provider still receives the current prompt and any relevant tool results. See [the owner core API](docs/lifeos/core.md) for confirmation requirements on direct operations.
 
 ## API guide
 
@@ -86,8 +86,8 @@ The [Swagger UI](http://127.0.0.1:8000/docs) includes request schemas and lets y
 | Store a document | `POST /api/documents` accepts a UTF-8 `.txt` file up to 1 MiB, including UTF-8 with BOM. `PUT /api/documents/{id}` replaces the file under the same ID. `GET /api/documents/{id}/content` returns the original text. |
 | Inspect the index | `GET /api/index/{kind}/{id}` reports `pending`, `ready`, or `failed` for `notes` or `documents`. On failure, inspect `error`, fix the cause, and `POST` to the same URL to requeue. With no key, records stay pending. |
 | Search and answer | `POST /api/rag/search` returns matching passages. `POST /api/rag/ask` returns an answer and sources. Both accept `question`, `limit`, and optional `kind` and `category_id`. |
-| Stream chat | `POST /api/chats` creates a conversation. List conversations with `GET /api/chats` or read one at `GET /api/chats/{id}`. Send a `message` and UUID `request_id` to `POST /api/chats/{id}/messages`. Each NDJSON line contains a `delta`, `tool`, `done`, or `error` event. |
-| Run one agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply, tool calls, and pending confirmations. Send `{"confirm":true}` or `{"confirm":false}` to `POST /api/agent/confirmations/{action_id}` to resolve a deletion request. |
+| Stream chat | `POST /api/chats` creates an empty conversation. List conversations with `GET /api/chats` or read one at `GET /api/chats/{id}`. Send a `message` and UUID `request_id` to `POST /api/chats/{id}/messages`. Each NDJSON line contains a `delta`, `tool`, `done`, or `error` event. `tool` reports a supported tool. New `done` events carry a transient reply with an empty `confirmations` array. A request ID for a saved turn replays only with the original message. Retrying a new turn runs it again. |
+| Run one agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply and tool results, with an empty `confirmations` array. Use `POST /api/agent/confirmations/{action_id}` with `{"confirm":true}` or `{"confirm":false}` only to resolve an existing legacy request. |
 
 For example, send `{"title":"Water the apple trees","priority":"high"}` to `POST /api/tasks`. The task starts in `todo`. Send `{"status":"done"}` to `PATCH /api/tasks/{id}` using the returned ID. The intermediate status is `in_progress`.
 
@@ -102,13 +102,13 @@ For example, send `{"title":"Water the apple trees","priority":"high"}` to `POST
 | `OPENROUTER_CHAT_MODEL` | Defaults to `openrouter/free`. Chat needs streaming and tool calling support. |
 | `OPENROUTER_EMBEDDING_MODEL` | Defaults to `nvidia/nemotron-3.5-embed-1b:free`. The adapter takes the first 1,536 components of its 2,048-dimensional output. Other models must return 1,536 dimensions for the current schema. |
 
-Run `docker compose logs api indexer db` to inspect the services. Stop them with `docker compose down`. Documents, vectors, and chat history persist in the project's `postgres_data` named volume.
+Run `docker compose logs api indexer db` to inspect the services. Stop them with `docker compose down`. Documents, vectors, conversation metadata, and previously saved chat history persist in the project's `postgres_data` named volume.
 
 ## Tests
 
 The [CI workflow](.github/workflows/ci.yml) builds the TypeScript frontend and Python service, starts PostgreSQL from an empty volume on the runner, applies migrations, and runs the integration suite against the running app. The tests exercise real database constraints and pgvector ordering. Scripted models, deterministic vectors, and mocked provider HTTP responses keep the suite independent of model availability and paid API calls.
 
-For an end-to-end example, see `test_chat_search_links_back_to_uploaded_text` in [the agent tests](backend/tests/test_agent.py). It uploads a document, indexes it, streams a chat turn that calls search, and follows the returned source URL back to the original text. The test also checks what the model received and what the user sees when reopening the conversation.
+For an end-to-end example, see `test_chat_search_links_back_to_uploaded_text` in [the agent tests](backend/tests/test_agent.py). It uploads a document, indexes it, streams a chat turn that calls search, and follows the returned source URL back to the original text. The test also checks that the model receives the passage and that the conversation history stays empty.
 
 To reproduce CI locally alongside your personal instance, run these commands from the project root in a fresh shell. The example configuration supplies an empty provider key. The distinct Compose project has its own database volume.
 

@@ -6,7 +6,7 @@ import {Library} from './knowledge/Library';
 import {activeSection} from './knowledge/records';
 
 const examples = [
-  ['✎', 'Записать мысль', 'Сохрани заметку о '],
+  ['▤', 'Посмотреть проекты', 'Покажи мои проекты'],
   ['☷', 'Посмотреть задачи', 'Покажи мои задачи'],
   ['⌕', 'Найти в заметках', 'Найди в моей базе знаний ']
 ];
@@ -132,7 +132,7 @@ function App() {
         <a className="lib-link" href="#knowledge/notes">База знаний</a></header>
       <section className="scroll" aria-label="Переписка">
         {empty ? <div className="welcome"><div className="illustration"><Book large/></div><h1>С чего начнём?</h1>
-          <p>Спросите о своих заметках, разберите задачи<br className="wide"/> или сохраните новую мысль.</p>
+          <p>Посмотрите задачи и проекты или найдите информацию в базе знаний.<br className="wide"/> Новые сообщения исчезнут при обновлении страницы.</p>
           <div className="examples">{examples.map(([icon,label,text]) => <button disabled={busy} key={label} onClick={() => {setDraft(text); input.current?.focus();}}>
             <span aria-hidden="true">{icon}</span>{label}</button>)}</div></div>
           : <div className="thread">{turns.map(t => <article key={t.request_id}><div className="user">{t.prompt}</div><div className="by"><Book/>Контекст</div>
