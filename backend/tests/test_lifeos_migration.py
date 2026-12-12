@@ -97,3 +97,26 @@ class MigrationTests(unittest.TestCase):
                 "SELECT DISTINCT source,created_at,updated_at,completed_at,due_at FROM tasks"
             ).all(), [("legacy_unknown",None,None,None,None)])
             self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM task_status_history").scalar(), 0)
+
+    def test_existing_confirmations_survive_and_receipts_enforce_unique_requests(self):
+        command.upgrade(self.config, "0007_operation_audit")
+        confirmation_id = uuid4()
+        request_id = uuid4()
+        with self.engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO pending_deletions(id, task_id, version, expires_at)
+                VALUES (:id, 42, '101', now() + interval '10 minutes')
+            """), {"id": confirmation_id})
+        command.upgrade(self.config, "head")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(text("SELECT id, task_id, version FROM pending_deletions")).one(),
+                             (confirmation_id, 42, "101"))
+            self.assertEqual(conn.execute(text("SELECT count(*) FROM proposals")).scalar_one(), 0)
+        insert_receipt = text("""
+            INSERT INTO workflow_receipts(origin, request_id, digest, task_id)
+            VALUES ('agent', :request, repeat('a', 64), 42)
+        """)
+        with self.engine.begin() as conn:
+            conn.execute(insert_receipt, {"request": request_id})
+        with self.assertRaises(IntegrityError), self.engine.begin() as conn:
+            conn.execute(insert_receipt, {"request": request_id})

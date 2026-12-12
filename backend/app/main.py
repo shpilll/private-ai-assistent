@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.database import make_engine, vector_installed
 from app.agent.routes import router as agent_router
+from app.approvals.routes import router as approvals_router
 from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.routes import router
 from app.rag.providers import ProviderError
@@ -47,6 +48,7 @@ app.add_middleware(OwnerAuthMiddleware)
 app.include_router(router)
 app.include_router(rag_router)
 app.include_router(agent_router)
+app.include_router(approvals_router)
 app.include_router(chat_router)
 
 
