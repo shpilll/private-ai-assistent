@@ -4,9 +4,12 @@ from hmac import compare_digest
 import os
 from urllib.parse import urlsplit
 
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.policy import ExecutionContext, Origin, _issue_owner_context
 
 OWNER_TOKEN_ENV = "LIFEOS_OWNER_TOKEN"
 PUBLIC_HEALTH_PATHS = {"/health/live", "/health/ready"}
@@ -57,6 +60,13 @@ def same_origin(request: Request) -> bool:
     return expected is not None and origin_tuple(origin) == expected
 
 
+def owner_execution(request: Request) -> ExecutionContext:
+    context = getattr(request.state, "execution_context", None)
+    if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
+        raise HTTPException(401, "Owner authentication required")
+    return context
+
+
 class OwnerAuthMiddleware:
     """Authenticate HTTP requests before routing without buffering request or response bodies."""
 
@@ -84,6 +94,7 @@ class OwnerAuthMiddleware:
         elif scheme == "basic" and request.method not in SAFE_METHODS and not same_origin(request):
             response = JSONResponse({"detail": "Same-origin request required"}, status_code=403)
         else:
+            request.state.execution_context = _issue_owner_context()
             await self.app(scope, receive, send)
             return
 
