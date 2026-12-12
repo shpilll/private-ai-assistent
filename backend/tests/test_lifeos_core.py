@@ -200,3 +200,43 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(changed['project_id'])
         self.assertEqual(changed['version'], task['version'] + 1)
         self.assertNotEqual(changed['updated_at'], task['updated_at'])
+
+    def test_retained_project_cannot_validate_stale_area(self):
+        from fastapi import HTTPException
+        from app.db.models import Project
+        from app.knowledge.service import CoreService
+
+        _, a = self.create('categories')
+        _, b = self.create('categories')
+        _, p = self.create('projects', category_id=a['id'])
+        path, t = self.create('tasks', category_id=a['id'])
+        engine = make_engine()
+        self.addCleanup(engine.dispose)
+        with Session(engine, expire_on_commit=False) as first, Session(engine) as second:
+            cached = first.get(Project, p['id'])
+            CoreService(second, Project).update(p['id'], {'category_id': b['id']})
+            self.assertEqual(cached.category_id, a['id'])
+            with self.assertRaises(HTTPException) as failure:
+                CoreService(first, Task).update(t['id'], {'project_id': p['id']})
+            self.assertEqual(failure.exception.status_code, 422)
+        self.assertIsNone(self.http('GET', path)[0]['project_id'])
+
+    def test_parent_delete_after_other_session_updates_retained_task(self):
+        from app.db.models import Project
+        from app.knowledge.service import CoreService
+
+        project, p = self.create('projects')
+        path, t = self.create('tasks', project_id=p['id'])
+        _, tag = self.http('GET', project)
+        engine = make_engine()
+        self.addCleanup(engine.dispose)
+        with Session(engine, expire_on_commit=False) as first, Session(engine) as second:
+            cached = first.get(Task, t['id'])
+            updated = CoreService(second, Task).update(t['id'], {'title': 'Updated elsewhere'})
+            self.assertEqual(updated.version, 2)
+            self.assertEqual(cached.version, 1)
+            CoreService(first, Project).delete(p['id'], if_match=tag)
+        persisted, _ = self.http('GET', path)
+        self.assertIsNone(persisted['project_id'])
+        self.assertEqual(persisted['version'], 3)
+        self.assertEqual(persisted['title'], 'Updated elsewhere')

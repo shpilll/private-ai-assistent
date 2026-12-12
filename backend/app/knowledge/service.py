@@ -45,13 +45,15 @@ class CoreService(Records):
     def _references(self, values):
         for name, model in (("category_id", Category), ("project_id", Project), ("goal_id", Goal)):
             record_id = values.get(name)
-            if record_id is not None and self.session.get(model, record_id) is None:
+            if record_id is not None and self.session.get(model, record_id, populate_existing=True) is None:
                 raise InvalidReference()
 
     def _validate_area(self, row):
         """Check only this row and descendants affected by its changed links."""
-        goals = {g.id: g for g in self.session.scalars(select(Goal)).all()}
-        projects = {p.id: p for p in self.session.scalars(select(Project)).all()}
+        # The lock orders database writes. Refresh ORM instances too, since an
+        # adapter can retain objects loaded before another session committed.
+        goals = {g.id: g for g in self.session.scalars(select(Goal).execution_options(populate_existing=True)).all()}
+        projects = {p.id: p for p in self.session.scalars(select(Project).execution_options(populate_existing=True)).all()}
 
         def goal_areas(goal_id):
             goal = goals.get(goal_id)
@@ -69,7 +71,7 @@ class CoreService(Records):
             affected_projects = {p.id for p in projects.values() if p.goal_id == row.id}
         for project_id in affected_projects:
             check(project_areas(projects[project_id]))
-        for task in self.session.scalars(select(Task)).all():
+        for task in self.session.scalars(select(Task).execution_options(populate_existing=True)).all():
             affected = (isinstance(row, Task) and task.id == row.id
                         or task.project_id in affected_projects
                         or isinstance(row, Goal) and task.goal_id == row.id)
@@ -134,7 +136,9 @@ class CoreService(Records):
             # in the same transaction as the explicitly confirmed parent deletion.
             link = {Category: "category_id", Goal: "goal_id", Project: "project_id"}.get(self.model)
             if link:
-                tasks = self.session.scalars(select(Task).where(getattr(Task, link) == record_id).with_for_update()).all()
+                linked_tasks = (select(Task).where(getattr(Task, link) == record_id)
+                                .with_for_update().execution_options(populate_existing=True))
+                tasks = self.session.scalars(linked_tasks).all()
                 now = datetime.now(timezone.utc)
                 for task in tasks:
                     setattr(task, link, None)
