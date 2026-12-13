@@ -60,7 +60,7 @@ Scoped creation also deduplicates equivalent active tasks across request UUIDs. 
 | `POST /api/proposals/{id}/approve` | Apply the stored command if it still passes validation and approval checks. |
 | `POST /api/proposals/{id}/reject` | Reject a pending proposal without applying its command. |
 
-Use the owner bearer credential or Basic authentication as `owner`. A Basic-authenticated decision requires a same-origin request. Decisions accept no body or an empty JSON object. The owner reviews the stored operation, target, area, payload and reason before choosing a decision. For example, set `proposal_id` to a UUID returned by the list. `curl` prompts for the owner password.
+Use the owner bearer credential or Basic authentication as `owner`. A Basic-authenticated decision requires a same-origin request. The body may be omitted, JSON `null`, or an empty JSON object (`{}`). A JSON object with fields or any other JSON value returns 422. The owner reviews the stored operation, target, area, payload and reason before choosing a decision. For example, set `proposal_id` to a UUID returned by the list. `curl` prompts for the owner password.
 
 ```sh
 base_url=http://127.0.0.1:8000

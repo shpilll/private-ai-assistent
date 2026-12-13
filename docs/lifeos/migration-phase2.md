@@ -23,6 +23,12 @@ function Invoke-ComposeStep {
 Remove-Item Env:LIFEOS_OWNER_TOKEN -ErrorAction SilentlyContinue
 $source = @('-p', $project, '--env-file', $sourceEnv, '-f', (Join-Path $sourceDir 'compose.yaml'))
 $candidate = @('-p', $project, '--env-file', $sourceEnv, '-f', (Join-Path $candidateDir 'compose.yaml'))
+$counts = 'SELECT (SELECT count(*) FROM categories), (SELECT count(*) FROM goals), (SELECT count(*) FROM projects), (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_status_history), (SELECT count(*) FROM notes), (SELECT count(*) FROM documents), (SELECT count(*) FROM chunks), (SELECT count(*) FROM conversations), (SELECT count(*) FROM chat_turns), (SELECT count(*) FROM pending_deletions)'
+```
+
+Check the candidate's effective owner credential and preserve the running Phase 1 API image.
+
+```powershell
 $config = Invoke-ComposeStep @candidate config --format json | Out-String | ConvertFrom-Json
 $hasOwnerToken = -not [string]::IsNullOrWhiteSpace($config.services.api.environment.LIFEOS_OWNER_TOKEN)
 Remove-Variable config
@@ -51,7 +57,6 @@ Stop external writers and the app services. Keep writers stopped through cutover
 
 ```powershell
 Invoke-ComposeStep @source stop api indexer
-$counts = 'SELECT (SELECT count(*) FROM categories), (SELECT count(*) FROM goals), (SELECT count(*) FROM projects), (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_status_history), (SELECT count(*) FROM notes), (SELECT count(*) FROM documents), (SELECT count(*) FROM chunks), (SELECT count(*) FROM conversations), (SELECT count(*) FROM chat_turns), (SELECT count(*) FROM pending_deletions)'
 $countCommand = 'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"'
 $sourceCounts = Invoke-ComposeStep @source exec -T db sh -ec $countCommand sh $counts | Out-String
 $dbContainer = Invoke-ComposeStep @source ps -q db
@@ -62,6 +67,7 @@ docker cp "${dbContainer}:$containerDump" $archive
 if ($LASTEXITCODE -ne 0) { throw 'Database backup copy failed.' }
 $backupHash = (Get-FileHash $archive -Algorithm SHA256).Hash
 $backupHash | Set-Content "$archive.sha256"
+$sourceCounts.Trim() | Set-Content "$archive.counts"
 ```
 
 ## 2. Restore and rehearse in isolation
@@ -122,9 +128,17 @@ Sign in at the published address as `owner` with the deployment password. Check 
 
 Alembic downgrade refuses to discard proposal, receipt and audit state. For rollback, stop the candidate and external writers. Retain the upgraded database for reconciliation of activity since the backup. Verify the saved archive hash, restore the archive into a new empty database, and verify its `0006` revision and baseline data. Use the preserved checkout and the image captured before the candidate was built. The following example restores onto the original DB service under a new database name, leaving the upgraded database available.
 
+In the original shell, keep the `$stamp` for the selected backup. In a fresh shell, restore the deployment path and project variables from step 1, run only its first PowerShell block, and set `$stamp` to the identifier in `lifeos-<stamp>.dump`. The recovery commands load the corresponding private counts and image metadata and locate the currently running source DB container.
+
 ```powershell
+$archive = Join-Path $backupDir "lifeos-$stamp.dump"
+$imageArchive = Join-Path $backupDir "lifeos-$stamp-image.tar"
+$containerDump = "/tmp/lifeos-$stamp.dump"
+$sourceCounts = Get-Content -Raw -ErrorAction Stop "$archive.counts"
 Invoke-ComposeStep @candidate stop api indexer
 if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256")) { throw 'Archive hash changed.' }
+$dbContainer = Invoke-ComposeStep @source ps -q db
+if (-not $dbContainer) { throw 'Expected a running source database container.' }
 docker cp $archive "${dbContainer}:$containerDump"
 if ($LASTEXITCODE -ne 0) { throw 'Recovery archive copy failed.' }
 $recoveredDb = "recover_$stamp"
