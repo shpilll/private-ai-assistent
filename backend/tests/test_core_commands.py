@@ -11,12 +11,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from app.approvals.schemas import Decision
+from app.approvals.service import ProposalService
 from app.db import models
 from app.db.database import Base, make_engine
 from app.db.records import Records
 from app.knowledge import service
 from app.main import app
-from app.policy import Action, Origin, Outcome, _issue_owner_context, issue_approved_context, issue_scoped_context
+from app.policy import Action, Origin, Outcome, _issue_owner_context, issue_scoped_context
 from http_helpers import owner_headers
 
 
@@ -195,7 +197,7 @@ class CoreCommandTests(unittest.TestCase):
             self.assertIsNotNone(db.get(models.PendingDeletion, pending))
         self.assertEqual([row.operation for row in self.audit("task", task["id"])], ["task_create"])
 
-    def test_transactions_share_an_inherited_scope_and_flush_without_committing(self):
+    def test_l2_command_with_inherited_scope_cannot_apply_without_workflow(self):
         area = self.post("categories", autonomy_level="L2", strategic_priority=1)
         goal = self.post("goals", category_id=area["id"])
         project = self.post("projects", goal_id=goal["id"])
@@ -209,86 +211,81 @@ class CoreCommandTests(unittest.TestCase):
             assessment = commands.assess(cmd, context)
             self.assertEqual((assessment.action, assessment.outcome), (Action.TASK_CREATE, Outcome.ALLOW))
             self.assertEqual(assessment.area.id, area["id"])
-            saved = commands.apply(cmd, context)
-            saved_id = saved.id
-            self.assertEqual((saved.status, saved.source), ("todo", "scheduled"))
+            with self.assertRaises(HTTPException) as failure:
+                commands.apply(cmd, context)
+            self.assertEqual(failure.exception.status_code, 403)
+            self.assertEqual(commands.list(0, 10), [])
+            self.assertIsNone(db.get(models.WorkflowReceipt, (context.origin.value, context.request_id)))
+            self.assertIsNone(db.scalar(select(models.OperationAudit).where(
+                models.OperationAudit.request_id == context.request_id,
+            )))
+
+    def test_owner_application_flushes_without_committing(self):
+        context = _issue_owner_context()
+        with Session(self.engine) as db:
+            commands = service.CoreService(db, models.Task)
+            cmd = commands.prepare(service.Operation.CREATE, values={"title": "Owner backlog"})
+            saved_id = commands.apply(cmd, context).id
             with Session(self.engine) as other:
                 self.assertIsNone(other.get(models.Task, saved_id))
             db.commit()
         rows = self.audit("task", saved_id)
         self.assertEqual([(row.request_id, row.origin, row.actor_class) for row in rows],
-                         [(context.request_id, "scheduled", "scheduled")])
+                         [(context.request_id, "owner_http", "owner")])
 
     def test_scoped_create_cannot_use_an_old_orm_copy_of_area_policy(self):
         area = self.post("categories", autonomy_level="L2")
         context = issue_scoped_context(origin=Origin.AGENT, actor="fixture", allowed_actions=[Action.TASK_CREATE],
                                        allowed_area_ids=[area["id"]])
         path = f"/api/categories/{area['id']}"
-        with Session(self.engine) as db:
+        with Session(self.engine, expire_on_commit=False) as db:
             cached = db.get(models.Category, area["id"])
+            db.commit()
             tag = self.client.get(path).headers["ETag"]
             response = self.client.patch(path, json={"active": False}, headers={"If-Match": tag})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertTrue(cached.active)
-            commands = service.CoreService(db, models.Task)
-            cmd = commands.prepare(service.Operation.CREATE, values={"title": "Blocked", "category_id": area["id"]})
             with self.assertRaises(HTTPException) as failure:
-                commands.apply(cmd, context)
+                ProposalService(db).submit(Action.TASK_CREATE, context=context,
+                                           values={"title": "Blocked", "category_id": area["id"]})
             self.assertEqual(failure.exception.status_code, 403)
-            self.assertEqual(commands.list(0, 10), [])
+            self.assertEqual(service.CoreService(db, models.Task).list(0, 10), [])
 
     def test_scoped_creation_with_deadline_requires_approval(self):
         area = self.post("categories", autonomy_level="L2")
         context = issue_scoped_context(origin=Origin.AGENT, actor="fixture", allowed_actions=[Action.TASK_CREATE],
                                        allowed_area_ids=[area["id"]])
-        operation = getattr(service, "Operation", None)
-        self.assertIsNotNone(operation, "The core needs registered operations for internal callers")
+        values = {"title": "Timed", "category_id": area["id"], "due_date": "2027-01-02"}
         with Session(self.engine) as db:
             commands = service.CoreService(db, models.Task)
-            cmd = commands.prepare(operation.CREATE, values={"title": "Timed", "category_id": area["id"],
-                                                              "due_date": "2027-01-02"})
+            cmd = commands.prepare(service.Operation.CREATE, values=values)
             assessment = commands.assess(cmd, context)
             self.assertTrue(assessment.sensitive)
             self.assertEqual(assessment.outcome, Outcome.REQUIRE_APPROVAL)
-            with self.assertRaises(HTTPException) as failure:
-                commands.apply(cmd, context)
-            self.assertEqual(failure.exception.status_code, 403)
+            db.rollback()
+            workflow = ProposalService(db)
+            pending = workflow.submit(Action.TASK_CREATE, context=context, values=values,
+                                      reason="Prepare the January review before its deadline")
+            self.assertEqual(pending.status, "pending")
             self.assertEqual(commands.list(0, 10), [])
-            proposal_id = uuid4()
-            approved = issue_approved_context(approver=_issue_owner_context(), original=context,
-                                               proposal_id=proposal_id, action=assessment.action,
-                                               area=assessment.area, sensitive=assessment.sensitive)
-            for incorrect_id in (None, uuid4()):
-                with self.assertRaises(HTTPException) as blocked:
-                    commands.apply(cmd, approved, proposal_id=incorrect_id)
-                self.assertEqual(blocked.exception.status_code, 403)
-            result = commands.apply(cmd, approved, proposal_id=proposal_id)
-            self.assertEqual(result.source, "approved_proposal")
+            db.rollback()
+            approved = workflow.decide(pending.proposal_id, Decision.APPROVE, context=_issue_owner_context())
+            self.assertEqual(approved.status, "approved")
+            self.assertEqual(commands.get(approved.result.task_id).source, "approved_proposal")
 
-    def test_approved_scoped_context_cannot_move_task_to_another_granted_area(self):
+    def test_scoped_submission_cannot_propose_a_move_to_another_granted_area(self):
         first = self.post("categories", autonomy_level="L2")
         second = self.post("categories", autonomy_level="L2")
         task = self.post("tasks", category_id=first["id"])
         context = issue_scoped_context(origin=Origin.AGENT, actor="fixture", allowed_actions=[Action.TASK_UPDATE],
                                        allowed_area_ids=[first["id"], second["id"]])
-        operation = getattr(service, "Operation", None)
-        self.assertIsNotNone(operation, "The core needs registered operations for internal callers")
         with Session(self.engine) as db:
-            commands = service.CoreService(db, models.Task)
-            cmd = commands.prepare(operation.UPDATE, record_id=task["id"],
-                                   values={"category_id": second["id"]})
-            assessment = commands.assess(cmd, context)
-            self.assertEqual(assessment.outcome, Outcome.DENY)
-            allowed = commands.prepare(operation.UPDATE, record_id=task["id"], values={"title": "Same scope"})
-            allowed_assessment = commands.assess(allowed, context)
-            proposal_id = uuid4()
-            approved = issue_approved_context(approver=_issue_owner_context(), original=context, proposal_id=proposal_id,
-                                               action=allowed_assessment.action, area=allowed_assessment.area,
-                                               sensitive=allowed_assessment.sensitive)
             with self.assertRaises(HTTPException) as failure:
-                commands.apply(cmd, approved, proposal_id=proposal_id)
+                ProposalService(db).submit(Action.TASK_UPDATE, context=context, target_id=task["id"],
+                                           values={"category_id": second["id"]}, reason="Reorganize the backlog")
             self.assertEqual(failure.exception.status_code, 403)
-            self.assertEqual(commands.get(task["id"]).category_id, first["id"])
+            self.assertEqual(db.get(models.Task, task["id"]).category_id, first["id"])
+            self.assertIsNone(db.scalar(select(models.Proposal)))
 
 
 class MigratedAuditTests(unittest.TestCase):

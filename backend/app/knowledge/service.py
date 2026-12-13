@@ -7,7 +7,6 @@ from enum import StrEnum
 import hashlib
 import json
 from types import MappingProxyType
-from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -173,17 +172,18 @@ class CoreService(Records):
         assessment, _ = self._inspect(command, context)
         return assessment
 
-    def apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None,
-              proposal_id: UUID | None = None):
+    def apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None):
+        """Apply an owner command inside the caller's transaction."""
+        if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
+            raise HTTPException(403, "Owner execution context required")
+        return self._apply(command, context, if_match=if_match)
+
+    def _apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None):
         """Authorize, apply, and audit inside the caller's transaction.
 
-        Approval callers must validate the exact stored command and versions in
-        that transaction and supply the ID of the locked proposal.
+        ProposalService owns scoped receipts and deduplication and validates the
+        locked proposal and exact stored command before approval execution.
         """
-        if not isinstance(context, ExecutionContext):
-            raise HTTPException(403, "Trusted execution context required")
-        if context.origin is Origin.APPROVAL and (proposal_id is None or proposal_id != context.proposal_id):
-            raise HTTPException(403, "Execution requires the matching stored proposal")
         assessment, row = self._inspect(command, context)
         if assessment.outcome is Outcome.REQUIRE_APPROVAL and context.origin is Origin.OWNER_HTTP:
             self._confirm(row, if_match)
@@ -222,8 +222,6 @@ class CoreService(Records):
         self._owner_command(command, context, if_match=if_match)
 
     def _owner_command(self, command, context, *, if_match=None):
-        if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
-            raise HTTPException(403, "Owner execution context required")
         try:
             row = self.apply(command, context, if_match=if_match)
             self._commit()

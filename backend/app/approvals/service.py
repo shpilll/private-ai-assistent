@@ -121,13 +121,15 @@ class ProposalService:
             policy = self.core.assess(command, context)
             if policy.outcome is Outcome.DENY or policy.area is None:
                 raise HTTPException(403, "Operation is outside the authorized policy")
+            if policy.outcome is Outcome.REQUIRE_APPROVAL and not reason:
+                raise HTTPException(422, "A reason is required for a proposal")
 
             area_id = policy.area.id
             scenario_key = _scenario_key(context, command, area_id)
             receipt = WorkflowReceipt(origin=key[0], request_id=key[1], digest=digest, scenario_key=scenario_key)
             if policy.outcome is Outcome.ALLOW:
                 task_id = self._active_task(scenario_key, area_id)
-                receipt.task_id = task_id if task_id is not None else self.core.apply(command, context).id
+                receipt.task_id = task_id if task_id is not None else self.core._apply(command, context).id
             else:
                 versions = self._versions(command, area_id)
                 now = datetime.now(timezone.utc)
@@ -230,7 +232,7 @@ class ProposalService:
             # Expected domain failures leave the proposal transaction valid and
             # roll back any work that the core flushed before detecting them.
             with self.session.begin_nested():
-                task = self.core.apply(command, executor, proposal_id=row.id)
+                task = self.core._apply(command, executor)
                 task_id = task.id
         except _EXPECTED_FAILURES as error:
             if isinstance(error.__cause__, SQLAlchemyError):

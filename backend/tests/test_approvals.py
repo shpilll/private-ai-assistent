@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from inspect import signature
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -12,12 +13,13 @@ from sqlalchemy import func, literal_column, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.approvals.service import ProposalService
+from app.approvals.service import ProposalService, _proposal_digest, _request_digest
 from app.db import models
 from app.db.database import Base, make_engine
 from app.db.records import InvalidReference
+from app.knowledge.service import CoreService, Operation
 from app.main import app
-from app.policy import Action, Origin, _issue_owner_context, issue_scoped_context
+from app.policy import Action, Origin, _issue_owner_context, issue_approved_context, issue_scoped_context
 from http_helpers import owner_headers
 
 
@@ -61,7 +63,8 @@ class ApprovalTests(unittest.TestCase):
             allowed_area_ids=[area_id], request_id=request_id,
         )
 
-    def submit(self, context, action=Action.TASK_CREATE, *, target_id=None, reason="", **values):
+    def submit(self, context, action=Action.TASK_CREATE, *, target_id=None,
+               reason="Review the proposed task change", **values):
         with Session(self.engine) as db:
             return ProposalService(db).submit(
                 action, context=context, target_id=target_id, values=values, reason=reason,
@@ -91,7 +94,7 @@ class ApprovalTests(unittest.TestCase):
         for origin, status in ((Origin.AGENT, "inbox"), (Origin.SCHEDULED, "todo")):
             with self.subTest(origin=origin):
                 result = self.submit(self.scoped(area, origin=origin), title="Read chapter",
-                                     status=status, project_id=project)
+                                     status=status, project_id=project, reason="")
                 self.assertEqual(result.status, "applied")
                 self.assertIsNone(result.proposal_id)
                 task = self.task(result.task_id)
@@ -158,6 +161,83 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(self.submit(context, title="Prepare notes", category_id=area,
                                      reason="Weekly practice"), first)
         self.assertEqual(self.count(models.Task), 0)
+
+    def test_owner_application_accepts_no_proposal_id_argument(self):
+        # Check the public call boundary without running an unauthorized write.
+        with self.assertRaises(TypeError):
+            signature(CoreService.apply).bind(None, None, None, proposal_id=uuid4())
+
+    def test_approval_contexts_cannot_apply_outside_owner_decisions(self):
+        area = self.create("categories", autonomy_level="L1")
+        context = self.scoped(area)
+        values = {"title": "Review the material", "category_id": area}
+        pending = self.submit(context, **values)
+
+        def verify_denial(proposal_id, title):
+            with Session(self.engine) as db:
+                core = CoreService(db, models.Task)
+                command = core.prepare(Operation.CREATE, values={**values, "title": title})
+                policy = core.assess(command, context)
+                executor = issue_approved_context(
+                    approver=_issue_owner_context(), original=context, proposal_id=proposal_id,
+                    action=policy.action, area=policy.area, sensitive=policy.sensitive,
+                )
+                with self.assertRaises(HTTPException) as rejection:
+                    core.apply(command, executor)
+                self.assertEqual(rejection.exception.status_code, 403)
+
+        unknown = uuid4()
+        verify_denial(unknown, values["title"])
+        self.assertEqual(self.decision(unknown).status_code, 404)
+        verify_denial(pending.proposal_id, "Substituted task")
+        self.assertEqual(self.proposal(pending.proposal_id)["status"], "pending")
+        self.assertEqual(self.count(models.Task), 0)
+
+        approved = self.decision(pending.proposal_id)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual(self.task(approved.json()["result"]["task_id"])["title"], values["title"])
+        verify_denial(pending.proposal_id, "Second task after approval")
+        self.assertEqual(self.decision(pending.proposal_id).json(), approved.json())
+        self.assertEqual(self.count(models.Task), 1)
+        self.assertEqual(self.count(models.WorkflowReceipt), 1)
+        self.assertEqual(self.count(models.OperationAudit, models.OperationAudit.object_type == "task"), 1)
+
+    def test_new_proposal_requires_nonblank_reason(self):
+        area = self.create("categories", autonomy_level="L1")
+        context = self.scoped(area)
+        values = {"title": "Review the material", "category_id": area}
+        with Session(self.engine) as db:
+            service = ProposalService(db)
+            for arguments in ({}, {"reason": " \t \n"}):
+                with self.subTest(arguments=arguments):
+                    with self.assertRaises(HTTPException) as rejection:
+                        service.submit(Action.TASK_CREATE, context=context, values=values, **arguments)
+                    self.assertEqual(rejection.exception.status_code, 422)
+        self.assertEqual(self.count(models.Task), 0)
+        self.assertEqual(self.count(models.Proposal), 0)
+        self.assertEqual(self.count(models.WorkflowReceipt), 0)
+        pending = self.submit(context, **values, reason="   Prepare for next week's review   ")
+        self.assertEqual(self.proposal(pending.proposal_id)["reason"], "Prepare for next week's review")
+
+    def test_existing_blank_reason_proposal_can_replay_and_be_approved(self):
+        area = self.create("categories", autonomy_level="L1")
+        context = self.scoped(area)
+        values = {"title": "Review the material", "category_id": area}
+        pending = self.submit(context, **values)
+        with Session(self.engine) as db, db.begin():
+            # Fixture for an intact proposal stored before the reason requirement.
+            row = db.get(models.Proposal, pending.proposal_id)
+            row.reason = ""
+            receipt = db.get(models.WorkflowReceipt, (context.origin.value, context.request_id))
+            command = CoreService(db, models.Task).prepare(Operation.CREATE, values=values)
+            receipt.digest = _request_digest(context, command, row.payload, row.reason)
+            receipt.proposal_digest = _proposal_digest(row)
+
+        self.assertEqual(self.submit(context, **values, reason=""), pending)
+        approved = self.decision(pending.proposal_id)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual((approved.json()["status"], approved.json()["reason"]), ("approved", ""))
+        self.assertEqual(self.submit(context, **values, reason=""), pending)
 
     def test_scope_and_schedule_changes_require_owner_approval(self):
         area = self.create("categories", autonomy_level="L2")

@@ -17,7 +17,7 @@ Each scoped command must resolve to one active area covered by the actor's area 
 
 ## Submit from trusted backend code
 
-Use a fresh SQLAlchemy `Session` with `ProposalService.submit(action, context=..., target_id=..., values=..., reason=...)`. Keep the request UUID in the calling workflow so a retry uses the same issued identity and input.
+Use a fresh SQLAlchemy `Session` with `ProposalService.submit(action, context=..., target_id=..., values=..., reason=...)`. Keep the request UUID in the calling workflow so a retry uses the same issued identity and input. `CoreService.apply(command, context, if_match=...)` accepts only authenticated owner contexts. Scoped effects go through `ProposalService.submit` and proposal effects go through `ProposalService.decide` with the authenticated owner context.
 
 ```python
 from app.approvals.service import ProposalService
@@ -45,7 +45,7 @@ result = ProposalService(session).submit(
 | `task_update` | The same fields, all optional. Supply the existing task ID as `target_id`. Null clears a nullable link, date or optional detail. |
 | `task_delete` | Supply `target_id` and omit `values` or pass `{}`. |
 
-`due_date` is date-only. `due_at` and `deferred_until` require exact timestamps with an offset. A non-null `due_date`, `due_at`, `deferred_until` or `waiting_reason` makes creation sensitive. `reason` is trimmed and limited to 500 characters. Field validation rejects extras, including client-written source, version and timestamps. The workflow service rejects an unregistered operation or denied policy with 403. Internal callers receive the core validation, missing record or invalid reference error when the command fails those checks.
+`due_date` is date-only. `due_at` and `deferred_until` require exact timestamps with an offset. A non-null `due_date`, `due_at`, `deferred_until` or `waiting_reason` makes creation sensitive. `reason` is trimmed and limited to 500 characters. Supply a reason that explains why the change is proposed. A new approval-required submission with a missing or blank reason returns 422. Direct L2 effects may omit it, and previously stored blank reasons remain valid for exact replays and decisions. Field validation rejects extras, including client-written source, version and timestamps. The workflow service rejects an unregistered operation or denied policy with 403. Internal callers receive the core validation, missing record or invalid reference error when the command fails those checks.
 
 `SubmissionResult` is `applied` with a task ID for a direct effect or active-task match, or `pending` with a proposal UUID. Receipts key submissions by `(origin, request UUID)` and compare the normalized operation, target, validated payload, reason, actor and grants. An exact retry returns the saved submission result even after the task has changed or the proposal has been decided. Conflicting reuse returns 409. Fetch the proposal to read its current decision.
 
@@ -85,6 +85,6 @@ Proposals start `pending` and expire after ten minutes. Reads display overdue pe
 
 ## Transactions and limits
 
-Submissions and decisions each own one transaction and take the shared PostgreSQL core advisory lock before reading receipts, proposal state or dependencies. Approval locks the proposal row before applying against the locked task. Task effects, status history, the approval result and audit commit together. Direct scoped effects and receipts also commit together. Unexpected database failures roll back the transaction so the request or decision can be retried. PostgreSQL rejects updates, deletes, and truncation of the audit table. The audit contains the request UUID, origin, actor class, registered operation, object type and ID, generic result and timestamp. It excludes payloads, actor names and error text. Declined, expired and conflicting decisions are recorded as proposal state.
+Submissions and decisions each own one transaction and take the shared PostgreSQL core advisory lock before reading receipts, proposal state or dependencies. Approval locks the proposal row before applying against the locked task. Task effects, status history, the approval result and audit commit together. Direct scoped effects and receipts also commit together. Unexpected database failures roll back the transaction so the request or decision can be retried. PostgreSQL rejects updates, deletes, and truncation of the audit table. The audit contains the request UUID, origin, actor class, registered operation, object type and ID, generic result and timestamp. It excludes payloads, proposal reasons, actor names and error text. Declined, expired and conflicting decisions are recorded as proposal state.
 
 The owner API offers review and decisions. Scoped submission is an application interface for trusted backend callers. Phase 2 provides no job runner, model write tools or proposal UI. The shared lock serializes core writes for this single-owner installation. Direct SQL writers are outside the application lock and policy contract.
