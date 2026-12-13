@@ -1,5 +1,7 @@
 # Upgrade from 0005_chat to LifeOS core
 
+Run this procedure from the Phase 1 release whose image has Alembic head `0006_lifeos_core`. Startup migrates to the selected image's head. Once Phase 1 is verified, use the [Phase 2 backup and upgrade runbook](migration-phase2.md) before starting a Phase 2 image against that installation.
+
 Revision `0006_lifeos_core` runs in a PostgreSQL transaction. Existing category IDs, titles and links stay intact. All existing categories receive priority 3, autonomy L0 and active status. An exact title match with one or more existing categories skips that seed entirely. Both duplicate rows retain their IDs and conservative defaults. A missing seed title creates a new area with its specified policy. The Alembic revision records completion, so subsequent starts preserve edits, renames and deletions. Legacy tasks keep date-only deadlines and unknown timestamps. Their source is `legacy_unknown`. New direct entries default to `owner_direct`.
 
 ## Backup and rehearsal

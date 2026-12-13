@@ -8,7 +8,7 @@ A single-user workspace for turning personal notes into answers and tasks. Uploa
 
 ## Run locally
 
-**Upgrading an existing installation?** Follow the [backup and upgrade runbook](docs/lifeos/migration.md) before building the image or starting the stack. Preserve the running API image and back up the database, then rehearse the upgrade on an isolated restore. The API applies migrations automatically at startup.
+**Upgrading an existing installation?** Follow the [Phase 2 upgrade runbook](docs/lifeos/migration-phase2.md) before starting the candidate against your existing database. Preserve the running `0006` API image and take a database backup. Rehearse the upgrade to `0009` on an isolated restore and verify owner login. The API applies migrations automatically at startup. Installations still on `0005_chat` start with the [Phase 1 upgrade](docs/lifeos/migration.md).
 
 ### Fresh install
 
@@ -75,6 +75,7 @@ flowchart LR
 | Revision-aware indexing | Editing a note or replacing a file immediately excludes its old passages from search. The worker embeds overlapping chunks in batches, then checks the source revision before replacing its vectors in one transaction. Each hit carries a character offset and source URL. |
 | Read-only turns | New chat and agent turns expose `get_tasks`, `get_projects`, and `search_knowledge`. The app streams or returns the result without saving or indexing the prompt, reply, or tool results. The chat creation endpoint still saves an empty conversation record. |
 | Legacy replay and decisions | Previously saved turns remain readable. Send the original message and `request_id` to replay a saved turn without calling the model. An owner may still resolve an existing legacy task deletion request. It expires ten minutes after creation, and approval checks the task version. |
+| Scoped task workflows | Trusted backend callers can submit task commands under area policy and explicit grants. The owner reviews pending proposals through the API. Chat and agent tool turns retain read-only access. |
 | Separate provider interfaces | Embeddings, answer generation, and tool calling have separate Python protocols. A different chat adapter can reuse the existing embeddings. The index profile includes the embedding provider, model, dimensions, and chunking version. |
 
 The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The streaming model can receive up to eight previously saved turns from the selected conversation, with text length limits. New turns are independent of one another. The configured AI provider receives the current prompt and relevant tool results. Task results carry IDs, titles, statuses and deadlines. Project results carry IDs, titles and statuses. See [the owner core API](docs/lifeos/core.md) for confirmation requirements on direct operations.
@@ -92,6 +93,7 @@ The [Swagger UI](http://127.0.0.1:8000/docs) includes request schemas and lets y
 | Search and answer | `POST /api/rag/search` returns matching passages. `POST /api/rag/ask` returns an answer and sources. Both accept `question`, `limit`, and optional `kind` and `category_id`. |
 | Stream chat | `POST /api/chats` creates an empty conversation. List conversations with `GET /api/chats` or read one at `GET /api/chats/{id}`. Send a `message` and UUID `request_id` to `POST /api/chats/{id}/messages`. Each NDJSON line contains a `delta`, `tool`, `done`, or `error` event. `tool` reports a supported tool. New `done` events carry a transient reply with an empty `confirmations` array. A request ID for a saved turn replays only with the original message. Retrying a new turn runs it again. |
 | Run one agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply and tool results, with an empty `confirmations` array. Use `POST /api/agent/confirmations/{action_id}` with `{"confirm":true}` or `{"confirm":false}` only to resolve an existing legacy request. |
+| Review and decide on proposals | `GET /api/proposals` lists proposals. `GET /api/proposals/{id}` reads one. After reviewing it, the owner can `POST` to `/{id}/approve` or `/{id}/reject` under `/api/proposals`. See the [Phase 2 policy and API contract](docs/lifeos/phase2.md) for authentication, replay and conflicts. |
 
 For example, send `{"title":"Water the apple trees","priority":"high"}` to `POST /api/tasks`. The task starts in `todo`. Send `{"status":"done"}` to `PATCH /api/tasks/{id}` using the returned ID. The intermediate status is `in_progress`.
 
@@ -149,6 +151,7 @@ The liveness endpoint at `GET /health/live` checks that the API can handle reque
 | Location | Responsibility |
 | --- | --- |
 | [backend/app/knowledge](backend/app/knowledge) | Resource routes and Pydantic schemas |
+| [backend/app/approvals](backend/app/approvals) | Scoped workflow submission and owner proposal decisions |
 | [backend/app/db](backend/app/db) | ORM models, repositories, vector search, and confirmation state |
 | [backend/app/rag](backend/app/rag) | Chunking, indexing worker, retrieval, and provider implementations |
 | [backend/app/rag/wiring.py](backend/app/rag/wiring.py) | Adapter selection for embeddings, generation, and tool calling |
@@ -157,3 +160,5 @@ The liveness endpoint at `GET /health/live` checks that the API can handle reque
 | [backend/migrations](backend/migrations) | Alembic schema revisions |
 | [backend/tests](backend/tests) | HTTP integration tests, database tests, and provider adapter tests |
 | [frontend/src](frontend/src) | React chat and knowledge base UI |
+
+See the [LifeOS roadmap](docs/ROADMAP.md) for the next planned phase.

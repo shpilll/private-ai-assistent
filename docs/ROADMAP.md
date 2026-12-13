@@ -1,0 +1,17 @@
+# LifeOS roadmap
+
+LifeOS is a single-owner, backend-first assistant. Each phase has its own acceptance checks and preserves existing PostgreSQL data and no-key workflows.
+
+| Phase | Deliverable and acceptance |
+| --- | --- |
+| 0 · Baseline | Existing integration suite, architecture inventory and backup/restore baseline. See the [baseline audit](lifeos/baseline.md). |
+| 1 · Secure core | Owner authentication and CRUD for areas, goals, projects and tasks without a model key. Idempotent seeds, retained legacy IDs and explicit strong ETag confirmation for sensitive owner writes. See the [owner core API](lifeos/core.md). |
+| 2 · Scoped task workflows and approvals | Shared command authorization, L0/L1/L2 policy, audit, versioned proposals and retry-safe receipts. PostgreSQL coverage for stale decisions, scope reassignment, races and rollback. Existing installations require the [upgrade rehearsal](lifeos/migration-phase2.md) before startup. See the [Phase 2 contract](lifeos/phase2.md). |
+| 3 · Scheduling and daily planning **(next)** | Date-aware commitments, explicit unknown availability, capacity and ranking, editable drafts and owner-approved revisions. Acceptance includes conflict after a concurrent edit, approved plans surviving restart, and removal of plan items preserving tasks and deadlines. |
+| 4 · Assistant orchestration and memory | Scoped tools, explicit saves, temporary chat, budgets, retry-safe mutations and RAG compatibility. Ordinary chat creates no durable memory. |
+| 5 · Activity and learning tracker | Manual time and timers, topic status, explicit evidence and actual versus estimated time. Learning progress requires distinct input. |
+| 6 · Scheduler and reports | Durable jobs and delivery retries, reminders, daily and weekly reports, adaptation proposals and exports. Duplicate triggers have one effect. |
+| 7 · Telegram adapter | Allowlisted owner, commands and buttons without AI, bounded text and voice input, versioned approval and proactive delivery. |
+| 8 · Deployment | VPS Compose, secure secrets and networking, tested recovery, operational health and logs, and a one-week pilot. |
+| 9 · Controlled research | On-demand or scheduled search with provider budgets, deduplication and explicit memory saves. |
+| 10 · Telegram Mini App | Calendar, tasks and analytics on the authenticated API with Telegram `initData` verification. |
