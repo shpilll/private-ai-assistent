@@ -168,11 +168,13 @@ class WorkflowReceipt(Base):
         CheckConstraint("origin IN ('agent','scheduled')", name="receipt_origin"),
         CheckConstraint("num_nonnulls(proposal_id, task_id) = 1", name="receipt_result"),
         UniqueConstraint("proposal_id", name="receipt_proposal"),
+        CheckConstraint("proposal_digest IS NULL OR proposal_id IS NOT NULL", name="receipt_proposal_digest"),
     )
 
     origin: Mapped[str] = mapped_column(String(16), primary_key=True)
     request_id: Mapped[UUID] = mapped_column(primary_key=True)
     digest: Mapped[str] = mapped_column(String(64))
+    proposal_digest: Mapped[str | None] = mapped_column(String(64))
     scenario_key: Mapped[str | None] = mapped_column(String(64), index=True)
     proposal_id: Mapped[UUID | None] = mapped_column(ForeignKey("proposals.id"))
     task_id: Mapped[int | None]

@@ -2,12 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import func, literal_column, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -320,14 +321,18 @@ class ApprovalTests(unittest.TestCase):
                          204)
         self.assertEqual(self.decision(deletion.proposal_id).json()["status"], "conflict")
 
+    def submit_expired(self, area):
+        class PastClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) - timedelta(minutes=11)
+
+        with patch("app.approvals.service.datetime", PastClock):
+            return self.submit(self.scoped(area), title="Expired task", category_id=area)
+
     def test_expired_reads_and_decisions_leave_target_unchanged(self):
         area = self.create("categories", autonomy_level="L1")
-        pending = self.submit(self.scoped(area), title="Expired task", category_id=area)
-        with Session(self.engine) as db:
-            row = db.get(models.Proposal, pending.proposal_id)
-            row.created_at = datetime.now(timezone.utc) - timedelta(minutes=11)
-            row.expires_at = row.created_at + timedelta(minutes=10)
-            db.commit()
+        pending = self.submit_expired(area)
         self.assertEqual(self.proposal(pending.proposal_id)["status"], "expired")
         with Session(self.engine) as db:
             self.assertEqual(db.get(models.Proposal, pending.proposal_id).status, "pending")
@@ -336,6 +341,47 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(expired.json()["status"], "expired")
         self.assertIsNotNone(expired.json()["decided_at"])
         self.assertEqual(self.decision(pending.proposal_id, "reject").json(), expired.json())
+        self.assertEqual(self.count(models.Task), 0)
+
+    def test_changed_dependency_snapshot_cannot_authorize_stale_action(self):
+        area = self.create("categories", autonomy_level="L1")
+        task_id = self.create("tasks", category_id=area)
+        pending = self.submit(self.scoped(area), Action.TASK_UPDATE, target_id=task_id, status="done")
+        self.patch("tasks", task_id, description="Owner edit after submission")
+        with Session(self.engine) as db:
+            current_version = db.scalar(select(literal_column("xmin::text")).select_from(models.Task)
+                                        .where(models.Task.id == task_id))
+            row = db.get(models.Proposal, pending.proposal_id)
+            row.expected_versions = {**row.expected_versions, f"tasks/{task_id}": current_version}
+            db.commit()
+
+        conflict = self.decision(pending.proposal_id)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["status"], "conflict")
+        self.assertEqual(self.task(task_id)["status"], "todo")
+
+    def test_changed_expiry_cannot_extend_the_approval_window(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending = self.submit_expired(area)
+        with Session(self.engine) as db:
+            db.get(models.Proposal, pending.proposal_id).expires_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+            db.commit()
+
+        conflict = self.decision(pending.proposal_id)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["status"], "conflict")
+        self.assertEqual(self.count(models.Task), 0)
+
+    def test_changed_creation_time_invalidates_the_snapshot(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending = self.submit(self.scoped(area), title="Created ordering", category_id=area)
+        with Session(self.engine) as db:
+            db.get(models.Proposal, pending.proposal_id).created_at -= timedelta(minutes=1)
+            db.commit()
+
+        conflict = self.decision(pending.proposal_id)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["status"], "conflict")
         self.assertEqual(self.count(models.Task), 0)
 
     def test_invalid_or_changed_saved_payload_becomes_conflict(self):
@@ -350,6 +396,26 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(conflict.status_code, 409, conflict.text)
                 self.assertEqual(conflict.json()["status"], "conflict")
         self.assertEqual(self.count(models.Task), 0)
+
+    def test_unsealed_preview_proposal_fails_closed_but_terminal_replay_survives(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending_context = self.scoped(area)
+        approved_context = self.scoped(area)
+        pending = self.submit(pending_context, title="Unsealed pending preview", category_id=area)
+        approved = self.submit(approved_context, title="Unsealed approved preview", category_id=area)
+        saved = self.decision(approved.proposal_id)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        with Session(self.engine) as db:
+            for context in (pending_context, approved_context):
+                receipt = db.get(models.WorkflowReceipt, (context.origin.value, context.request_id))
+                receipt.proposal_digest = None
+            db.commit()
+
+        conflict = self.decision(pending.proposal_id)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["status"], "conflict")
+        self.assertEqual(self.decision(approved.proposal_id).json(), saved.json())
+        self.assertEqual(self.count(models.Task), 1)
 
     def test_unexpected_postgres_failures_roll_back_target_audit_and_decision(self):
         area = self.create("categories", autonomy_level="L1")

@@ -49,6 +49,26 @@ def _request_digest(context: ExecutionContext, command: CoreCommand, payload: di
     ])
 
 
+def _proposal_digest(row: Proposal) -> str:
+    """Bind the entire immutable proposal independently of request replay."""
+    return _digest({
+        "id": str(row.id),
+        "request_id": str(row.request_id),
+        "origin": row.origin,
+        "actor": row.actor,
+        "allowed_actions": row.allowed_actions,
+        "allowed_area_ids": row.allowed_area_ids,
+        "operation": row.operation,
+        "target_id": row.target_id,
+        "area_id": row.area_id,
+        "payload": row.payload,
+        "reason": row.reason,
+        "expected_versions": row.expected_versions,
+        "created_at": row.created_at.astimezone(timezone.utc).isoformat(),
+        "expires_at": row.expires_at.astimezone(timezone.utc).isoformat(),
+    })
+
+
 def _scenario_key(context: ExecutionContext, command: CoreCommand, area_id: int) -> str | None:
     if command.action is not Action.TASK_CREATE:
         return None
@@ -121,6 +141,7 @@ class ProposalService:
                 self.session.add(proposal)
                 self.session.flush()
                 receipt.proposal_id = proposal.id
+                receipt.proposal_digest = _proposal_digest(proposal)
             self.session.add(receipt)
             return _submission_result(receipt)
 
@@ -146,12 +167,10 @@ class ProposalService:
             acquire_core_lock(self.session)
             row = self._get_proposal(proposal_id, lock=True)
             if row.status == "pending":
-                if row.expires_at <= datetime.now(timezone.utc):
-                    row.status = "expired"
-                elif decision is Decision.REJECT:
-                    row.status = "rejected"
-                else:
+                if decision is Decision.APPROVE:
                     self._approve(row, context)
+                else:
+                    row.status = "expired" if row.expires_at <= datetime.now(timezone.utc) else "rejected"
                 row.decided_at = datetime.now(timezone.utc)
             return _proposal_view(row, datetime.now(timezone.utc))
 
@@ -162,6 +181,14 @@ class ProposalService:
         return row
 
     def _approve(self, row: Proposal, approver: ExecutionContext) -> None:
+        receipt = self.session.get(WorkflowReceipt, (row.origin, row.request_id), populate_existing=True)
+        if receipt is None or receipt.proposal_id != row.id or receipt.proposal_digest != _proposal_digest(row):
+            row.status = "conflict"
+            return
+        if row.expires_at <= datetime.now(timezone.utc):
+            row.status = "expired"
+            return
+
         try:
             original = issue_scoped_context(
                 origin=Origin(row.origin), actor=row.actor, request_id=row.request_id,
@@ -174,8 +201,7 @@ class ProposalService:
             row.status = "conflict"
             return
 
-        receipt = self.session.get(WorkflowReceipt, (row.origin, row.request_id), populate_existing=True)
-        if (receipt is None or receipt.proposal_id != row.id or _payload(command) != row.payload
+        if (_payload(command) != row.payload
                 or receipt.digest != _request_digest(original, command, row.payload, row.reason)):
             row.status = "conflict"
             return
