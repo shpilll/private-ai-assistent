@@ -132,12 +132,17 @@ class OperationAudit(Base):
 class Proposal(Base):
     __tablename__ = "proposals"
     __table_args__ = (
-        CheckConstraint("origin IN ('agent','scheduled')", name="proposal_origin"),
-        CheckConstraint("operation IN ('task_create','task_update','task_delete')", name="proposal_operation"),
+        CheckConstraint("(operation = 'plan_activate' AND origin = 'owner_http') OR "
+                        "(operation <> 'plan_activate' AND origin IN ('agent','scheduled'))", name="proposal_origin"),
+        CheckConstraint("operation IN ('task_create','task_update','task_delete','plan_activate')",
+                        name="proposal_operation"),
         CheckConstraint("(operation = 'task_create') = (target_id IS NULL)", name="proposal_target"),
+        CheckConstraint("(operation = 'plan_activate') = (area_id IS NULL)", name="proposal_area"),
         CheckConstraint("status IN ('pending','approved','rejected','expired','conflict')", name="proposal_status"),
         CheckConstraint("(status = 'pending') = (decided_at IS NULL)", name="proposal_decision_time"),
-        CheckConstraint("(status = 'approved') = (result_task_id IS NOT NULL)", name="proposal_result"),
+        CheckConstraint("(status = 'approved' AND operation <> 'plan_activate') = (result_task_id IS NOT NULL) AND "
+                        "(status = 'approved' AND operation = 'plan_activate') = (result_plan_id IS NOT NULL) AND "
+                        "(result_plan_id IS NULL OR result_plan_id = target_id)", name="proposal_result"),
         CheckConstraint("expires_at > created_at", name="proposal_expiry"),
         CheckConstraint("jsonb_typeof(payload) = 'object'", name="proposal_payload_object"),
     )
@@ -151,7 +156,7 @@ class Proposal(Base):
     operation: Mapped[str] = mapped_column(String(16))
     # Keep historical identity even if the core record is deleted.
     target_id: Mapped[int | None]
-    area_id: Mapped[int]
+    area_id: Mapped[int | None]
     payload: Mapped[dict] = mapped_column(JSONB)
     reason: Mapped[str] = mapped_column(String(500))
     expected_versions: Mapped[dict[str, str]] = mapped_column(JSONB)
@@ -160,12 +165,16 @@ class Proposal(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_task_id: Mapped[int | None]
+    result_plan_id: Mapped[int | None]
 
 
 class WorkflowReceipt(Base):
     __tablename__ = "workflow_receipts"
     __table_args__ = (
-        CheckConstraint("origin IN ('agent','scheduled')", name="receipt_origin"),
+        CheckConstraint("origin IN ('agent','scheduled','owner_http') AND "
+                        "(origin <> 'owner_http' OR "
+                        "(proposal_id IS NOT NULL AND scenario_key IS NULL AND proposal_digest IS NOT NULL))",
+                        name="receipt_origin"),
         CheckConstraint("num_nonnulls(proposal_id, task_id) = 1", name="receipt_result"),
         UniqueConstraint("proposal_id", name="receipt_proposal"),
         CheckConstraint("proposal_digest IS NULL OR proposal_id IS NOT NULL", name="receipt_proposal_digest"),

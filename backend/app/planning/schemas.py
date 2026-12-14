@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.approvals.schemas import Reason
 from app.knowledge.schemas import LinkId, TaskStatus
 from app.planning.engine import DraftContent
 from app.scheduling.schemas import Diagnostic, Interval, SettingsView, UtcTimestamp
@@ -31,6 +32,16 @@ class DraftReplacement(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
     items: tuple[DraftItemInput, ...]
+
+
+class PlanProposalRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    reason: Annotated[Reason, Field(min_length=1)]
+
+
+class AdaptationRequest(PlanProposalRequest):
+    items: tuple[DraftItemInput, ...] | None = None
 
 
 class RevisionSummary(BaseModel):

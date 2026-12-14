@@ -56,6 +56,10 @@ class _PlanInputs:
     dependencies: PlanDependencies
 
 
+class PlanProposalExpired(Exception):
+    """The approval window ended while checking the live plan snapshot."""
+
+
 class PlanService:
     def __init__(self, session: Session):
         self.session = session
@@ -181,7 +185,7 @@ class PlanService:
         return self._proposal_snapshot(row, context, if_match=if_match)
 
     def _activate(self, plan_id: int, context: ExecutionContext, *, expected: PlanProposalSnapshot,
-                  now: datetime | None = None) -> tuple[PlanView, str]:
+                  now: datetime | None = None, expires_at: datetime | None = None) -> tuple[PlanView, str]:
         """Apply a sealed, owner-approved proposal inside its locked transaction.
 
         The proposal service verifies its durable receipt, exact target, and TTL
@@ -206,6 +210,8 @@ class PlanService:
             raise _problem(409, 'plan_snapshot_changed', 'The reviewed plan snapshot has changed')
 
         approved_at = datetime.now(UTC) if now is None else utc_clock(now)
+        if expires_at is not None and approved_at >= utc_clock(expires_at):
+            raise PlanProposalExpired()
         if actual.active_base is not None and actual.active_base.status == 'active':
             previous = self._by_id(actual.active_base.id)
             previous.status = 'superseded'

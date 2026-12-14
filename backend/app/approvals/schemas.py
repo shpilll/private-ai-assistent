@@ -34,19 +34,23 @@ class TaskResult(BaseModel):
     task_id: int
 
 
+class PlanResult(BaseModel):
+    plan_id: int
+
+
 class ProposalView(BaseModel):
     id: UUID
-    operation: Literal["task_create", "task_update", "task_delete"]
+    operation: Literal["task_create", "task_update", "task_delete", "plan_activate"]
     target_id: int | None
-    area_id: int
+    area_id: int | None
     payload: dict[str, JsonValue]
     reason: str
-    origin: Literal["agent", "scheduled"]
+    origin: Literal["agent", "scheduled", "owner_http"]
     status: ProposalStatus
     created_at: datetime
     expires_at: datetime
     decided_at: datetime | None
-    result: TaskResult | None
+    result: TaskResult | PlanResult | None
 
 
 @dataclass(frozen=True, slots=True)

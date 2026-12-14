@@ -1,13 +1,16 @@
-"""Owner routes for editable drafts, plan history, and closure."""
+"""Owner routes for editable drafts, plan proposals, plan history, and closure."""
 
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
+from app.approvals.schemas import ProposalView
+from app.approvals.service import ProposalService
 from app.knowledge.routes import session_for_request
 from app.planning.schemas import (
-    DraftReplacement, NewDraftRequest, PlanConflicts, PlanView, RevisionNumber, RevisionSummary,
+    AdaptationRequest, DraftReplacement, NewDraftRequest, PlanConflicts, PlanProposalRequest, PlanView,
+    RevisionNumber, RevisionSummary,
 )
 from app.planning.service import PlanService
 from app.policy import ExecutionContext
@@ -55,6 +58,20 @@ def replace_draft(local_date: LocalDate, revision: RevisionNumber, data: DraftRe
             local_date, revision, data, context=context, if_match=if_match,
         )
     return view
+
+
+@router.post('/{local_date}/revisions/{revision}/proposal', status_code=201)
+def propose_activation(local_date: LocalDate, revision: RevisionNumber, data: PlanProposalRequest,
+                       context: Owner, session: Database, if_match: IfMatch) -> ProposalView:
+    return ProposalService(session).propose_plan(
+        local_date, revision, context=context, if_match=if_match, reason=data.reason,
+    )
+
+
+@router.post('/{local_date}/adaptation', status_code=201)
+def propose_adaptation(local_date: LocalDate, data: AdaptationRequest, context: Owner, session: Database) -> ProposalView:
+    items = None if data.items is None else DraftReplacement(items=data.items)
+    return ProposalService(session).propose_adaptation(local_date, context=context, reason=data.reason, items=items)
 
 
 @router.get('/{local_date}/conflicts')

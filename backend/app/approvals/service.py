@@ -1,7 +1,7 @@
-"""Submit scoped workflows and resolve durable task proposals."""
+"""Submit scoped task workflows and resolve durable owner decisions."""
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from unicodedata import normalize
@@ -14,10 +14,12 @@ from sqlalchemy import and_, func, literal_column, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.approvals.schemas import Decision, ProposalView, Reason, SubmissionResult, TASK_OPERATIONS, TaskResult
+from app.approvals.schemas import Decision, PlanResult, ProposalView, Reason, SubmissionResult, TASK_OPERATIONS, TaskResult
 from app.db.models import Category, Goal, Project, Proposal, Task, WorkflowReceipt
 from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.service import CoreCommand, CoreService, acquire_core_lock, resolve_task_area
+from app.planning.schemas import DraftReplacement, PlanProposalSnapshot
+from app.planning.service import PlanProposalExpired, PlanService
 from app.policy import Action, ExecutionContext, Origin, Outcome, issue_approved_context, issue_scoped_context
 
 _PROPOSAL_TTL = timedelta(minutes=10)
@@ -49,9 +51,9 @@ def _request_digest(context: ExecutionContext, command: CoreCommand, payload: di
     ])
 
 
-def _proposal_digest(row: Proposal) -> str:
-    """Bind the entire immutable proposal independently of request replay."""
-    return _digest({
+def _proposal_digest(row: Proposal, *, request_digest: str | None = None) -> str:
+    """Bind the immutable proposal, using the original seal format for task rows."""
+    data = {
         "id": str(row.id),
         "request_id": str(row.request_id),
         "origin": row.origin,
@@ -66,7 +68,11 @@ def _proposal_digest(row: Proposal) -> str:
         "expected_versions": row.expected_versions,
         "created_at": row.created_at.astimezone(timezone.utc).isoformat(),
         "expires_at": row.expires_at.astimezone(timezone.utc).isoformat(),
-    })
+    }
+    if row.operation == Action.PLAN_ACTIVATE:
+        # A reviewed revision and an adaptation may produce the same kind of snapshot.
+        data["request_digest"] = request_digest
+    return _digest(data)
 
 
 def _scenario_key(context: ExecutionContext, command: CoreCommand, area_id: int) -> str | None:
@@ -84,11 +90,16 @@ def _submission_result(receipt: WorkflowReceipt) -> SubmissionResult:
 
 def _proposal_view(row: Proposal, now: datetime) -> ProposalView:
     status = "expired" if row.status == "pending" and row.expires_at <= now else row.status
+    result = None
+    if row.result_plan_id is not None:
+        result = PlanResult(plan_id=row.result_plan_id)
+    elif row.result_task_id is not None:
+        result = TaskResult(task_id=row.result_task_id)
     return ProposalView(
         id=row.id, operation=row.operation, target_id=row.target_id, area_id=row.area_id,
         payload=row.payload, reason=row.reason, origin=row.origin, status=status,
         created_at=row.created_at, expires_at=row.expires_at, decided_at=row.decided_at,
-        result=TaskResult(task_id=row.result_task_id) if row.result_task_id is not None else None,
+        result=result,
     )
 
 
@@ -131,21 +142,77 @@ class ProposalService:
                 task_id = self._active_task(scenario_key, area_id)
                 receipt.task_id = task_id if task_id is not None else self.core._apply(command, context).id
             else:
-                versions = self._versions(command, area_id)
-                now = datetime.now(timezone.utc)
-                proposal = Proposal(
-                    request_id=context.request_id, origin=context.origin.value, actor=context.actor,
-                    allowed_actions=sorted(context.allowed_actions), allowed_area_ids=sorted(context.allowed_area_ids),
-                    operation=action.value, target_id=command.record_id, area_id=area_id,
-                    payload=payload, reason=reason, expected_versions=versions, status="pending",
-                    created_at=now, expires_at=now + _PROPOSAL_TTL,
+                self._seal_proposal(
+                    context, receipt, action=action, target_id=command.record_id, area_id=area_id,
+                    payload=payload, reason=reason, versions=self._versions(command, area_id),
                 )
-                self.session.add(proposal)
-                self.session.flush()
-                receipt.proposal_id = proposal.id
-                receipt.proposal_digest = _proposal_digest(proposal)
             self.session.add(receipt)
             return _submission_result(receipt)
+
+    def propose_plan(self, local_date: date, revision: int, *, context: ExecutionContext,
+                     if_match: str | None, reason: str) -> ProposalView:
+        """Seal an existing reviewed draft in a dedicated transaction."""
+        return self._propose_plan(local_date, context=context, reason=reason, revision=revision, if_match=if_match)
+
+    def propose_adaptation(self, local_date: date, *, context: ExecutionContext, reason: str,
+                           items: DraftReplacement | None = None) -> ProposalView:
+        """Generate and seal the next draft in a single transaction."""
+        return self._propose_plan(local_date, context=context, reason=reason, items=items)
+
+    def _propose_plan(self, local_date: date, *, context: ExecutionContext, reason: str,
+                      revision: int | None = None, if_match: str | None = None,
+                      items: DraftReplacement | None = None) -> ProposalView:
+        _require_owner(context)
+        reason = _REASON.validate_python(reason)
+        if not reason:
+            raise HTTPException(422, "A reason is required for a proposal")
+        request = (["adaptation", items.model_dump(mode="json") if items is not None else None]
+                   if revision is None else ["reviewed_revision", revision, if_match])
+        digest = _digest([context.actor, Action.PLAN_ACTIVATE, local_date.isoformat(), request, reason])
+        with self.session.begin():
+            acquire_core_lock(self.session)
+            key = (context.origin.value, context.request_id)
+            receipt = self.session.get(WorkflowReceipt, key, with_for_update=True, populate_existing=True)
+            if receipt is not None:
+                if receipt.digest != digest:
+                    raise HTTPException(409, "Workflow request ID was already used with different input")
+                row = self._get_proposal(receipt.proposal_id)
+                if ((row.origin, row.request_id) != key or row.operation != Action.PLAN_ACTIVATE
+                        or receipt.proposal_digest != _proposal_digest(row, request_digest=digest)):
+                    raise HTTPException(409, "Plan proposal receipt does not match the saved proposal")
+                return _proposal_view(row, datetime.now(timezone.utc))
+
+            plans = PlanService(self.session)
+            if revision is None:
+                draft, tag = plans.generate_draft(local_date, context=context, items=items, require_active=True)
+                snapshot = plans.get_draft_for_proposal(draft.id, context=context, if_match=tag)
+            else:
+                snapshot = plans.get_draft_for_proposal(
+                    context=context, if_match=if_match, local_date=local_date, revision=revision,
+                )
+            receipt = WorkflowReceipt(origin=key[0], request_id=key[1], digest=digest)
+            row = self._seal_proposal(
+                context, receipt, action=Action.PLAN_ACTIVATE, target_id=snapshot.plan_id, area_id=None,
+                payload=snapshot.model_dump(mode="json"), reason=reason, versions={},
+            )
+            self.session.add(receipt)
+            return _proposal_view(row, datetime.now(timezone.utc))
+
+    def _seal_proposal(self, context: ExecutionContext, receipt: WorkflowReceipt, *, action: Action,
+                       target_id: int | None, area_id: int | None, payload: dict, reason: str,
+                       versions: dict[str, str]) -> Proposal:
+        now = datetime.now(timezone.utc)
+        row = Proposal(
+            request_id=context.request_id, origin=context.origin.value, actor=context.actor,
+            allowed_actions=sorted(context.allowed_actions), allowed_area_ids=sorted(context.allowed_area_ids),
+            operation=action.value, target_id=target_id, area_id=area_id, payload=payload,
+            reason=reason, expected_versions=versions, status="pending", created_at=now, expires_at=now + _PROPOSAL_TTL,
+        )
+        self.session.add(row)
+        self.session.flush()
+        receipt.proposal_id = row.id
+        receipt.proposal_digest = _proposal_digest(row, request_digest=receipt.digest)
+        return row
 
     def list(self, *, context: ExecutionContext, offset: int = 0, limit: int = 50) -> list[ProposalView]:
         _require_owner(context)
@@ -161,7 +228,7 @@ class ProposalService:
         return _proposal_view(row, datetime.now(timezone.utc))
 
     def decide(self, proposal_id: UUID, decision: Decision, *, context: ExecutionContext) -> ProposalView:
-        """Commit a terminal decision together with any task effect and audit."""
+        """Commit a terminal decision together with any approved effect and audit."""
         _require_owner(context)
         if not isinstance(decision, Decision):
             raise ValueError("A registered owner decision is required")
@@ -184,13 +251,20 @@ class ProposalService:
 
     def _approve(self, row: Proposal, approver: ExecutionContext) -> None:
         receipt = self.session.get(WorkflowReceipt, (row.origin, row.request_id), populate_existing=True)
-        if receipt is None or receipt.proposal_id != row.id or receipt.proposal_digest != _proposal_digest(row):
+        if (receipt is None or receipt.proposal_id != row.id
+                or receipt.proposal_digest != _proposal_digest(row, request_digest=receipt.digest)):
             row.status = "conflict"
             return
         if row.expires_at <= datetime.now(timezone.utc):
             row.status = "expired"
             return
 
+        if row.operation == Action.PLAN_ACTIVATE:
+            self._approve_plan(row, approver)
+        else:
+            self._approve_task(row, receipt, approver)
+
+    def _approve_task(self, row: Proposal, receipt: WorkflowReceipt, approver: ExecutionContext) -> None:
         try:
             original = issue_scoped_context(
                 origin=Origin(row.origin), actor=row.actor, request_id=row.request_id,
@@ -241,6 +315,42 @@ class ProposalService:
             return
         row.status = "approved"
         row.result_task_id = task_id
+
+    def _approve_plan(self, row: Proposal, approver: ExecutionContext) -> None:
+        # In this single-owner app, reconstitute authority from the verified
+        # decision request. The stored owner marker is checked, never used to mint grants.
+        if (row.origin != Origin.OWNER_HTTP or row.actor != approver.actor
+                or row.allowed_actions or row.allowed_area_ids or row.area_id is not None or row.expected_versions):
+            row.status = "conflict"
+            return
+        try:
+            snapshot = PlanProposalSnapshot.model_validate(row.payload)
+            if snapshot.plan_id != row.target_id or _digest(snapshot.model_dump(mode="json")) != _digest(row.payload):
+                row.status = "conflict"
+                return
+            executor = issue_approved_context(
+                approver=approver, original=approver, proposal_id=row.id,
+                action=Action.PLAN_ACTIVATE, area=None, sensitive=True,
+            )
+        except (ValueError, TypeError):
+            row.status = "conflict"
+            return
+
+        try:
+            with self.session.begin_nested():
+                active, _ = PlanService(self.session)._activate(
+                    snapshot.plan_id, executor, expected=snapshot, expires_at=row.expires_at,
+                )
+        except PlanProposalExpired:
+            row.status = "expired"
+            return
+        except _EXPECTED_FAILURES as error:
+            if isinstance(error.__cause__, SQLAlchemyError):
+                raise error.__cause__ from None
+            row.status = "conflict"
+            return
+        row.status = "approved"
+        row.result_plan_id = active.id
 
     def _versions(self, command: CoreCommand, area_id: int) -> dict[str, str]:
         """Capture the target and both current and prospective dependency paths."""
