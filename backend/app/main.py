@@ -13,6 +13,7 @@ from app.agent.routes import router as agent_router
 from app.approvals.routes import router as approvals_router
 from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.routes import router
+from app.planning.routes import router as planning_router
 from app.rag.providers import ProviderError
 from app.rag.wiring import open_providers
 from app.rag.routes import router as rag_router
@@ -52,6 +53,7 @@ app.include_router(agent_router)
 app.include_router(approvals_router)
 app.include_router(chat_router)
 app.include_router(scheduling_router)
+app.include_router(planning_router)
 
 
 @app.exception_handler(ProviderError)

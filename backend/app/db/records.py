@@ -15,6 +15,8 @@ class InvalidReference(Exception):
 
 class Records:
     def __init__(self, session: Session, model: type[Record]):
+        if not issubclass(model, Record):
+            raise TypeError("Only knowledge records use the generic repository")
         self.session = session
         self.model = model
 

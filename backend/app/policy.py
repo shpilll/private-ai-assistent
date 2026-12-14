@@ -15,6 +15,7 @@ class Action(StrEnum):
     CORE_UPDATE = "core_update"
     CORE_DELETE = "core_delete"
     AREA_POLICY_UPDATE = "area_policy_update"
+    PLAN_ACTIVATE = "plan_activate"
 
 
 class Outcome(StrEnum):
@@ -120,7 +121,7 @@ def decide(
     if not isinstance(context, ExecutionContext) or not isinstance(action, Action):
         return Outcome.DENY
     if context.origin is Origin.OWNER_HTTP:
-        return Outcome.REQUIRE_APPROVAL if sensitive else Outcome.ALLOW
+        return Outcome.REQUIRE_APPROVAL if sensitive or action is Action.PLAN_ACTIVATE else Outcome.ALLOW
     if context.origin is Origin.APPROVAL:
         approval = context._approval
         area_id = area.id if area is not None else None

@@ -1,5 +1,6 @@
 from alembic import context
 from app.db import models  # Register knowledge tables in Base.metadata.
+from app.planning import models as planning_models  # Register daily plan revisions.
 from app.scheduling import models as scheduling_models  # Register calendar tables.
 
 from app.db.database import Base, database_url, make_engine

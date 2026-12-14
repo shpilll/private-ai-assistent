@@ -125,13 +125,20 @@ class PolicyTests(unittest.TestCase):
 
     def test_owner_can_mutate_without_area_policy_and_sensitive_changes_require_confirmation(self):
         context = self.owner()
-        for action in self.Action:
+        for action in set(self.Action) - {self.Action.PLAN_ACTIVATE}:
             for area in (None, self.area("L0"), self.area("L2", active=False)):
                 with self.subTest(action=action, area=area):
                     self.assertIs(policy.decide(context, action, area), self.Outcome.ALLOW)
                     self.assertIs(policy.decide(context, action, area, sensitive=True),
                                   self.Outcome.REQUIRE_APPROVAL)
         self.assertIs(policy.decide(context, "unknown", None), self.Outcome.DENY)
+
+    def test_owner_plan_activation_always_requires_review(self):
+        context = self.owner()
+        for sensitive in (False, True):
+            with self.subTest(sensitive=sensitive):
+                self.assertIs(policy.decide(context, self.Action.PLAN_ACTIVATE, None, sensitive=sensitive),
+                              self.Outcome.REQUIRE_APPROVAL)
 
     def test_granted_task_actions_follow_area_autonomy(self):
         context = self.scoped()
