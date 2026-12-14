@@ -18,7 +18,7 @@ from app.planning.engine import DraftContent, ManualPlacement, RankTask, generat
 from app.planning.models import DailyPlan
 from app.planning.ranking import utc_clock
 from app.planning.schemas import (
-    ActiveBase, CapturedContext, CurrentTaskStatus, DraftReplacement, PlanConflicts, PlanDependencies,
+    ActiveBase, CapturedContext, CurrentTaskStatus, DraftMode, DraftReplacement, PlanConflicts, PlanDependencies,
     PlanProposalSnapshot, PlanView, RevisionSummary,
 )
 from app.policy import Action, ExecutionContext, Origin, Outcome, decide
@@ -117,7 +117,7 @@ class PlanService:
         content = DraftContent.model_validate(row.content)
         captured = self._captured(row)
         try:
-            current = self._inputs(local_date, context, {item.task_id for item in content.items})
+            current = self._inputs(local_date, context, {item.task_id for item in content.items}, mode=captured.mode)
         except HTTPException as error:
             if error.status_code not in (409, 422):
                 raise
@@ -232,7 +232,7 @@ class PlanService:
         if settings != captured.dependencies.settings:
             raise _problem(409, 'plan_inputs_changed', 'Review the draft after scheduling settings change',
                            diagnostics=(Diagnostic(code='settings_changed', message='Scheduling settings changed'),))
-        current = self._inputs(row.local_date, context, {item.task_id for item in view.items})
+        current = self._inputs(row.local_date, context, {item.task_id for item in view.items}, mode=captured.mode)
         changes = self._dependency_changes(captured.dependencies, current.dependencies)
         if changes:
             raise _problem(409, 'plan_inputs_changed', 'Review the draft after planning inputs change',
@@ -248,8 +248,9 @@ class PlanService:
         if items is not None and not isinstance(items, DraftReplacement):
             raise TypeError('Use a validated DraftReplacement')
         clock = datetime.now(UTC) if now is None else utc_clock(now)
+        mode: DraftMode = 'automatic' if items is None else 'manual'
         requested = {entry.task_id for entry in items.items} if items is not None else set()
-        inputs = self._inputs(row.local_date, context, requested)
+        inputs = self._inputs(row.local_date, context, requested, mode=mode)
         missing = sorted(requested - inputs.tasks.keys())
         if missing:
             raise _problem(422, 'unknown_plan_task', 'Each plan item must reference an existing task',
@@ -276,20 +277,23 @@ class PlanService:
         row.timezone = content.timezone
         row.content = content.model_dump(mode='json')
         row.captured_context = CapturedContext(
-            mode='automatic' if items is None else 'manual', dependencies=inputs.dependencies, active_base=base,
+            mode=mode, dependencies=inputs.dependencies, active_base=base,
         ).model_dump(mode='json')
 
-    def _inputs(self, local_date: date, context: ExecutionContext, selected: set[int]) -> _PlanInputs:
+    def _inputs(self, local_date: date, context: ExecutionContext, selected: set[int], *,
+                mode: DraftMode) -> _PlanInputs:
         calendar = self.schedule.calendar_day(local_date, context=context)
         zone = ZoneInfo(calendar.timezone)
         history = (select(TaskStatusHistory.task_id, func.max(TaskStatusHistory.changed_at).label('completed_at'))
                    .where(TaskStatusHistory.to_status == 'done').group_by(TaskStatusHistory.task_id).subquery())
         completed_at = func.greatest(Task.completed_at, history.c.completed_at)
-        # Include every potentially eligible deferred task independently of the clock.
-        candidate = or_(Task.status.in_(('todo', 'in_progress')),
+        scope = Task.id.in_(selected)
+        if mode == 'automatic':
+            # Include every potentially eligible deferred task independently of the clock.
+            scope = or_(scope, Task.status.in_(('todo', 'in_progress')),
                         and_(Task.status == 'deferred', Task.deferred_until.is_not(None)))
-        query = (select(Task, candidate, completed_at).outerjoin(history, history.c.task_id == Task.id)
-                 .where(or_(candidate, Task.id.in_(selected), completed_at.is_not(None)))
+        query = (select(Task, scope, completed_at).outerjoin(history, history.c.task_id == Task.id)
+                 .where(or_(scope, completed_at.is_not(None)))
                  .order_by(Task.id).execution_options(populate_existing=True))
         records = self.session.execute(query).all()
         projects = self._linked(Project, {task.project_id for task, _, _ in records})
@@ -301,7 +305,7 @@ class PlanService:
             project_goal = goals.get(project.goal_id) if project is not None else None
             return {record.category_id for record in (task, project, goal, project_goal) if record is not None} - {None}
 
-        linked = [(task, area_ids(task)) for task, is_candidate, _ in records if is_candidate or task.id in selected]
+        linked = [(task, area_ids(task)) for task, in_scope, _ in records if in_scope]
         used_areas = {area for _, ids in linked for area in ids}
         areas = self._linked(Category, used_areas)
         completions = {}

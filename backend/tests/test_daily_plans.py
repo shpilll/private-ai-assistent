@@ -332,6 +332,65 @@ class DailyPlanTests(unittest.TestCase):
         self.assertEqual(self.request('GET', self.path(first)).json()['status'], 'superseded')
         self.assertEqual(self.request('GET', DAY_PATH).json()['id'], successor.json()['id'])
 
+    def test_manual_draft_ignores_unrelated_todo_changes_but_rechecks_selected_task(self):
+        self.prepare_day()
+        selected = self.task('Reviewed task')
+        unrelated = self.task('Other task')
+        manual = self.patch(self.path(self.draft()), {'items': [{'task_id': selected['id']}]})
+        self.patch(f'/api/tasks/{unrelated["id"]}', {'priority': 'critical'})
+        self.task('New todo after review')
+
+        with Session(self.engine) as session:
+            self.assertEqual(self.snapshot(session, manual).plan_id, manual.json()['id'])
+
+        self.patch(f'/api/tasks/{selected["id"]}', {'priority': 'high'})
+        with Session(self.engine) as session, self.assertRaises(HTTPException) as raised:
+            self.snapshot(session, manual)
+        self.assertEqual(raised.exception.detail['code'], 'plan_inputs_changed')
+
+    def test_manual_adaptation_conflicts_ignore_unselected_todo_changes(self):
+        from app.planning.schemas import DraftReplacement
+        from app.planning.service import PlanService
+        self.prepare_day()
+        self.activate(self.draft())
+        selected = self.task('Reviewed task')
+        area = self.request('POST', '/api/categories', expected=201, json={'title': 'Unrelated area'}).json()
+        unrelated = self.task('Other task', category_id=area['id'])
+        items = DraftReplacement.model_validate({'items': [{'task_id': selected['id']}]})
+        with Session(self.engine) as session, session.begin():
+            plans = PlanService(session)
+            draft, tag = plans.generate_draft(date.fromisoformat(DAY), context=self.owner, items=items,
+                                              require_active=True)
+            expected = plans.get_draft_for_proposal(draft.id, context=self.owner, if_match=tag)
+            plans._activate(draft.id, self.executor(), expected=expected)
+
+        self.task('New todo after activation', category_id=area['id'])
+        self.patch(f'/api/tasks/{unrelated["id"]}', {'estimated_minutes': 160})
+        self.patch(f'/api/categories/{area["id"]}', {'strategic_priority': 5})
+        self.assertEqual(self.request('GET', f'{DAY_PATH}/conflicts').json()['diagnostics'], [])
+
+        self.patch(f'/api/tasks/{selected["id"]}', {'status': 'waiting'})
+        conflicts = self.request('GET', f'{DAY_PATH}/conflicts').json()['diagnostics']
+        self.assertIn('task_status_changed', {issue['code'] for issue in conflicts})
+
+    def test_manual_draft_rechecks_completions_in_a_selected_tasks_area(self):
+        self.prepare_day()
+        area = self.request('POST', '/api/categories', expected=201, json={'title': 'Selected area'}).json()
+        unrelated_area = self.request('POST', '/api/categories', expected=201,
+                                      json={'title': 'Unrelated area'}).json()
+        selected = self.task('Reviewed task', category_id=area['id'])
+        manual = self.patch(self.path(self.draft()), {'items': [{'task_id': selected['id']}]})
+
+        self.task('Finished elsewhere', status='done', category_id=unrelated_area['id'])
+        with Session(self.engine) as session:
+            self.assertEqual(self.snapshot(session, manual).plan_id, manual.json()['id'])
+
+        self.task('Finished in the selected area', status='done', category_id=area['id'])
+        with Session(self.engine) as session, self.assertRaises(HTTPException) as raised:
+            self.snapshot(session, manual)
+        self.assertEqual(raised.exception.detail['code'], 'plan_inputs_changed')
+        self.assertIn('completions_changed', {issue['code'] for issue in raised.exception.detail['diagnostics']})
+
     def test_live_conflicts_report_new_booking_and_missing_task_without_mutation(self):
         self.prepare_day()
         task = self.task('Candidate', estimated_minutes=30)

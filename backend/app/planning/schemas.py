@@ -12,6 +12,7 @@ from app.scheduling.schemas import Diagnostic, Interval, SettingsView, UtcTimest
 
 RevisionNumber = Annotated[int, Field(gt=0, le=2147483647)]
 PlanStatus = Literal['draft', 'active', 'superseded', 'closed']
+DraftMode = Literal['automatic', 'manual']
 
 
 class NewDraftRequest(BaseModel):
@@ -98,7 +99,7 @@ class PlanDependencies(BaseModel):
 class CapturedContext(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
 
-    mode: Literal['automatic', 'manual']
+    mode: DraftMode
     dependencies: PlanDependencies
     active_base: ActiveBase | None
 
