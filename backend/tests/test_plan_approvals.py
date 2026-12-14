@@ -155,6 +155,29 @@ class PlanApprovalTests(unittest.TestCase):
         self.call('GET', PLANS, expected=404)
         self.assertEqual(self.activation_audits(), [])
 
+    def test_owner_approval_context_cannot_activate_an_unproposed_draft(self):
+        reviewed = self.propose(self.draft())
+        unproposed = self.draft()
+        owner = _issue_owner_context()
+        unproposed_id = unproposed.json()['id']
+
+        for proposal_id in (uuid4(), UUID(reviewed['id'])):
+            with self.subTest(proposal_id=proposal_id), Session(self.engine) as db, db.begin():
+                plans = PlanService(db)
+                snapshot = plans.get_draft_for_proposal(unproposed_id, context=owner,
+                                                        if_match=unproposed.headers['ETag'])
+                executor = issue_approved_context(approver=owner, original=owner, proposal_id=proposal_id,
+                                                  action=Action.PLAN_ACTIVATE, area=None, sensitive=True)
+                prior_mutator = getattr(plans, '_activate', None)
+                if prior_mutator is not None:
+                    prior_mutator(unproposed_id, executor, expected=snapshot)
+                self.assertEqual(db.get(DailyPlan, unproposed_id).status, 'draft')
+
+        self.call('GET', PLANS, expected=404)
+        self.assertEqual(self.activation_audits(), [])
+        self.assertEqual(self.decide(reviewed)['result'], {'plan_id': reviewed['target_id']})
+        self.assertEqual(self.call('GET', self.revision_path(unproposed)).json()['status'], 'draft')
+
     def test_proposal_requires_exact_etag_nonblank_reason_and_owner_context(self):
         draft = self.draft()
         route = f'{self.revision_path(draft)}/proposal'
@@ -201,12 +224,6 @@ class PlanApprovalTests(unittest.TestCase):
                     issue_approved_context(approver=owner, original=scoped, proposal_id=UUID(proposal['id']),
                                            action=Action.PLAN_ACTIVATE, area=AreaPolicy(area, True, 'L2'),
                                            sensitive=True)
-                plans = PlanService(db)
-                snapshot = plans.get_draft_for_proposal(draft.json()['id'], context=owner,
-                                                        if_match=draft.headers['ETag'])
-                with self.assertRaises(HTTPException) as rejection:
-                    plans._activate(draft.json()['id'], scoped, expected=snapshot)
-                self.assertEqual(rejection.exception.status_code, 403)
         route = f'/api/proposals/{proposal["id"]}/approve'
         self.call('POST', route, expected=422, json={'actor': 'owner', 'action': 'plan_activate'})
         self.call('POST', route, expected=401, headers={'Authorization': 'Bearer unauthorized'})
@@ -301,13 +318,14 @@ class PlanApprovalTests(unittest.TestCase):
     def test_expiry_at_live_snapshot_validation_cannot_promote_a_plan(self):
         proposal = self.propose(self.draft())
         expiry = datetime.fromisoformat(proposal['expires_at'])
+        check_times = iter((expiry - timedelta(seconds=1), expiry))
 
-        class AtExpiry(datetime):
+        class CrossingExpiry(datetime):
             @classmethod
             def now(cls, tz=None):
-                return expiry.astimezone(tz)
+                return next(check_times, expiry).astimezone(tz)
 
-        with patch('app.planning.service.datetime', AtExpiry):
+        with patch('app.approvals.service.datetime', CrossingExpiry):
             self.assertEqual(self.decide(proposal, expected=409)['status'], 'expired')
         self.call('GET', PLANS, expected=404)
         self.assertEqual(self.activation_audits(), [])

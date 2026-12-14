@@ -1,7 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -16,7 +17,7 @@ from app.db.models import OperationAudit
 from app.db.records import RecordMissing, Records
 from app.main import app
 from app.policy import (
-    Action, AreaPolicy, Origin, Outcome, _issue_owner_context, decide, issue_approved_context, issue_scoped_context,
+    Action, AreaPolicy, Origin, Outcome, _issue_owner_context, decide, issue_scoped_context,
 )
 from http_helpers import owner_headers
 
@@ -81,15 +82,15 @@ class DailyPlanTests(unittest.TestCase):
             local_date=date.fromisoformat(DAY), revision=draft.json()['revision'],
         )
 
-    def executor(self):
-        return issue_approved_context(approver=self.owner, original=self.owner, proposal_id=uuid4(),
-                                      action=Action.PLAN_ACTIVATE, area=None, sensitive=True)
+    def propose(self, draft):
+        return self.request('POST', f'{self.path(draft)}/proposal', expected=201,
+                            headers={'If-Match': draft.headers['ETag']}, json={'reason': 'Review draft'}).json()
+
+    def approve(self, proposal, *, expected=200):
+        return self.request('POST', f'/api/proposals/{proposal["id"]}/approve', expected=expected)
 
     def activate(self, draft):
-        from app.planning.service import PlanService
-        with Session(self.engine) as session, session.begin():
-            expected = self.snapshot(session, draft)
-            return PlanService(session)._activate(expected.plan_id, self.executor(), expected=expected)
+        return self.approve(self.propose(draft))
 
     def audits(self):
         with Session(self.engine) as session:
@@ -261,31 +262,38 @@ class DailyPlanTests(unittest.TestCase):
         from app.planning.service import PlanService
         self.prepare_day()
         self.task('Candidate', estimated_minutes=30)
-        with Session(self.engine) as session, session.begin():
-            service = PlanService(session)
-            draft, tag = service.generate_draft(date.fromisoformat(DAY), context=self.owner,
-                                                 now=datetime(2035, 1, 2, 9, tzinfo=UTC))
-            expected = service.get_draft_for_proposal(draft.id, context=self.owner, if_match=tag)
+
+        class PlanningClock(datetime):
+            instant = datetime(2035, 1, 2, 9, tzinfo=UTC)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz)
+
+        with patch('app.planning.service.datetime', PlanningClock), patch('app.approvals.service.datetime', PlanningClock):
+            draft = self.draft()
+            proposal = self.propose(draft)
         self.request('POST', '/api/events', expected=201, json={
             'title': 'Outside', 'start_at': '2035-01-04T10:00:00Z', 'end_at': '2035-01-04T11:00:00Z',
         })
-        with Session(self.engine) as session, session.begin():
+        with Session(self.engine) as session:
             service = PlanService(session)
             with self.assertRaises(RecordMissing):
-                service.get_draft_for_proposal(draft.id, context=self.owner, if_match=tag, revision=2)
-            view, _ = service._activate(draft.id, self.executor(), expected=expected,
-                                        now=datetime(2035, 1, 2, 9, 1, tzinfo=UTC))
-            self.assertEqual(view.status, 'active')
-        later = self.draft()
-        with Session(self.engine) as session:
-            expected = self.snapshot(session, later)
+                service.get_draft_for_proposal(draft.json()['id'], context=self.owner,
+                                               if_match=draft.headers['ETag'], revision=2)
+        PlanningClock.instant += timedelta(minutes=1)
+        with patch('app.approvals.service.datetime', PlanningClock):
+            self.assertEqual(self.approve(proposal).json()['status'], 'approved')
+        active = self.request('GET', DAY_PATH).json()
+        self.assertEqual(active['items'], draft.json()['items'])
+        self.assertEqual(active['approved_at'], '2035-01-02T09:01:00Z')
+
+        later = self.propose(self.draft())
         self.request('POST', '/api/events', expected=201, json={
             'title': 'Inside', 'start_at': START, 'end_at': END,
         })
-        with Session(self.engine) as session, self.assertRaises(HTTPException) as raised, session.begin():
-            PlanService(session)._activate(later.json()['id'], self.executor(), expected=expected)
-        self.assertEqual(raised.exception.detail['code'], 'plan_inputs_changed')
-        self.assertEqual(self.request('GET', DAY_PATH).json()['id'], draft.id)
+        self.assertEqual(self.approve(later, expected=409).json()['status'], 'conflict')
+        self.assertEqual(self.request('GET', DAY_PATH).json()['id'], draft.json()['id'])
 
     def test_proposal_can_resolve_the_reviewed_route_address_under_exclusive_lock(self):
         from app.planning.service import PlanService
@@ -349,20 +357,15 @@ class DailyPlanTests(unittest.TestCase):
         self.assertEqual(raised.exception.detail['code'], 'plan_inputs_changed')
 
     def test_manual_adaptation_conflicts_ignore_unselected_todo_changes(self):
-        from app.planning.schemas import DraftReplacement
-        from app.planning.service import PlanService
         self.prepare_day()
         self.activate(self.draft())
         selected = self.task('Reviewed task')
         area = self.request('POST', '/api/categories', expected=201, json={'title': 'Unrelated area'}).json()
         unrelated = self.task('Other task', category_id=area['id'])
-        items = DraftReplacement.model_validate({'items': [{'task_id': selected['id']}]})
-        with Session(self.engine) as session, session.begin():
-            plans = PlanService(session)
-            draft, tag = plans.generate_draft(date.fromisoformat(DAY), context=self.owner, items=items,
-                                              require_active=True)
-            expected = plans.get_draft_for_proposal(draft.id, context=self.owner, if_match=tag)
-            plans._activate(draft.id, self.executor(), expected=expected)
+        proposal = self.request('POST', f'{DAY_PATH}/adaptation', expected=201, json={
+            'reason': 'Review the revised plan', 'items': [{'task_id': selected['id']}],
+        }).json()
+        self.approve(proposal)
 
         self.task('New todo after activation', category_id=area['id'])
         self.patch(f'/api/tasks/{unrelated["id"]}', {'estimated_minutes': 160})
@@ -408,7 +411,7 @@ class DailyPlanTests(unittest.TestCase):
         self.assertEqual(self.request('GET', DAY_PATH).json()['items'], draft.json()['items'])
         self.assertEqual(len(self.audits()), 1)
 
-    def test_direct_and_scoped_contexts_cannot_activate_or_write_generic_plan_records(self):
+    def test_scoped_context_and_generic_records_cannot_write_plans(self):
         from app.planning.models import DailyPlan
         from app.planning.service import PlanService
         self.prepare_day()
@@ -416,19 +419,12 @@ class DailyPlanTests(unittest.TestCase):
         scoped = issue_scoped_context(origin=Origin.AGENT, actor='assistant', allowed_actions=[Action.PLAN_ACTIVATE],
                                       allowed_area_ids=[1])
         self.assertEqual(decide(scoped, Action.PLAN_ACTIVATE, AreaPolicy(1, True, 'L2'), sensitive=True), Outcome.DENY)
-        other_approval = issue_approved_context(approver=self.owner, original=self.owner, proposal_id=uuid4(),
-                                                action=Action.TASK_UPDATE, area=None, sensitive=True)
         with Session(self.engine) as session:
-            snapshot = self.snapshot(session, draft)
-            for context in (self.owner, scoped, other_approval):
-                with self.subTest(origin=context.origin), self.assertRaises(HTTPException) as raised:
-                    PlanService(session)._activate(snapshot.plan_id, context, expected=snapshot)
-                self.assertEqual(raised.exception.status_code, 403)
             with self.assertRaises(HTTPException) as raised:
                 PlanService(session).generate_draft(date.fromisoformat(DAY), context=scoped)
             self.assertEqual(raised.exception.status_code, 403)
             with self.assertRaises(TypeError):
-                Records(session, DailyPlan).update(snapshot.plan_id, {'status': 'active'})
+                Records(session, DailyPlan).update(draft.json()['id'], {'status': 'active'})
         self.request('GET', DAY_PATH, expected=404)
         self.assertEqual(self.audits(), [])
 
@@ -465,11 +461,12 @@ class DailyPlanTests(unittest.TestCase):
         first = self.draft()
         self.activate(first)
         successor = self.draft()
+        proposal = self.propose(successor)
         with self.engine.begin() as conn:
             conn.exec_driver_sql(f'ALTER TABLE {self.schema}.operation_audit ADD CONSTRAINT reject_audit '
                                  "CHECK (operation NOT IN ('plan_activate', 'plan_close')) NOT VALID")
-        with self.assertRaises(IntegrityError):
-            self.activate(successor)
+        self.approve(proposal, expected=500)
+        self.assertEqual(self.request('GET', f'/api/proposals/{proposal["id"]}').json()['status'], 'pending')
         active = self.request('GET', DAY_PATH)
         self.assertEqual(active.json()['id'], first.json()['id'])
         self.assertEqual(self.request('GET', self.path(successor)).json()['status'], 'draft')

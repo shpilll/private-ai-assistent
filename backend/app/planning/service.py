@@ -21,7 +21,7 @@ from app.planning.schemas import (
     ActiveBase, CapturedContext, CurrentTaskStatus, DraftMode, DraftReplacement, PlanConflicts, PlanDependencies,
     PlanProposalSnapshot, PlanView, RevisionSummary,
 )
-from app.policy import Action, ExecutionContext, Origin, Outcome, decide
+from app.policy import ExecutionContext, Origin
 from app.scheduling.schemas import CalendarDay, Diagnostic
 from app.scheduling.service import ScheduleService
 
@@ -54,10 +54,6 @@ class _PlanInputs:
     tasks: dict[int, RankTask]
     ambiguous_tasks: set[int]
     dependencies: PlanDependencies
-
-
-class PlanProposalExpired(Exception):
-    """The approval window ended while checking the live plan snapshot."""
 
 
 class PlanService:
@@ -159,7 +155,10 @@ class PlanService:
         row.status = 'closed'
         row.closed_at = datetime.now(UTC)
         row.version += 1
-        self._audit(row, context, 'plan_close', 'owner')
+        self.session.add(OperationAudit(
+            request_id=context.request_id, origin=context.origin.value, actor_class='owner',
+            operation='plan_close', object_type='daily_plan', object_id=row.id, result='applied',
+        ))
         self.session.flush()
         return self._view(row)
 
@@ -183,47 +182,6 @@ class PlanService:
                     or (revision is not None and row.revision != revision)):
                 raise RecordMissing()
         return self._proposal_snapshot(row, context, if_match=if_match)
-
-    def _activate(self, plan_id: int, context: ExecutionContext, *, expected: PlanProposalSnapshot,
-                  now: datetime | None = None, expires_at: datetime | None = None) -> tuple[PlanView, str]:
-        """Apply a sealed, owner-approved proposal inside its locked transaction.
-
-        The proposal service verifies its durable receipt, exact target, and TTL
-        before issuing the action-bound approval context and calling this method.
-        The database effect and audit are flushed, leaving commit to that caller.
-        """
-        if (not isinstance(context, ExecutionContext) or context.origin is not Origin.APPROVAL
-                or context.proposal_id is None or decide(context, Action.PLAN_ACTIVATE, None, sensitive=True)
-                is not Outcome.ALLOW):
-            raise HTTPException(403, 'An owner-approved plan proposal is required')
-        self._lock()
-        row = self._by_id(plan_id)
-        if not isinstance(expected, PlanProposalSnapshot) or (
-            row.id, row.local_date, row.revision
-        ) != (expected.plan_id, expected.local_date, expected.revision):
-            raise _problem(409, 'plan_target_changed', 'The approved target does not match the draft revision')
-        # Calendar reads use the trusted owner who originally proposed this draft.
-        owner = context._approval.original
-        _owner(owner)
-        actual = self._proposal_snapshot(row, owner, if_match=expected.etag)
-        if actual != expected:
-            raise _problem(409, 'plan_snapshot_changed', 'The reviewed plan snapshot has changed')
-
-        approved_at = datetime.now(UTC) if now is None else utc_clock(now)
-        if expires_at is not None and approved_at >= utc_clock(expires_at):
-            raise PlanProposalExpired()
-        if actual.active_base is not None and actual.active_base.status == 'active':
-            previous = self._by_id(actual.active_base.id)
-            previous.status = 'superseded'
-            previous.version += 1
-            self.session.flush()
-
-        row.status = 'active'
-        row.approved_at = approved_at
-        row.version += 1
-        self._audit(row, context, 'plan_activate', 'approval_executor')
-        self.session.flush()
-        return self._view(row)
 
     def _proposal_snapshot(self, row: DailyPlan, context: ExecutionContext, *,
                            if_match: str | None) -> PlanProposalSnapshot:
@@ -427,9 +385,3 @@ class PlanService:
         )
         tag = _digest([resource_etag(row), [task.model_dump(mode='json') for task in live]])
         return view, f'"{tag}"'
-
-    def _audit(self, row: DailyPlan, context: ExecutionContext, operation: str, actor: str) -> None:
-        self.session.add(OperationAudit(
-            request_id=context.request_id, origin=context.origin.value, actor_class=actor,
-            operation=operation, object_type='daily_plan', object_id=row.id, result='applied',
-        ))
