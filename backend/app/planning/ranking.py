@@ -84,7 +84,7 @@ def eligible(task: RankTask, reference_at: datetime) -> bool:
 
 
 def _deadline(
-    task: RankTask, local_date: date, reference_at: datetime, reference_utc: datetime,
+    task: RankTask, reference_date: date, reference_at: datetime, reference_utc: datetime,
 ) -> tuple[DeadlineState, int]:
     if task.due_at is not None:
         if task.due_at < reference_utc:
@@ -93,9 +93,9 @@ def _deadline(
             due_local_date = task.due_at.astimezone(reference_at.tzinfo).date()
         except OverflowError:
             return 'future', 0
-        days_until = (due_local_date - local_date).days
+        days_until = (due_local_date - reference_date).days
     elif task.due_date is not None:
-        days_until = (task.due_date - local_date).days
+        days_until = (task.due_date - reference_date).days
         if days_until < 0:
             return 'overdue', -days_until
     else:
@@ -109,13 +109,13 @@ def _deadline(
 
 def score_task(
     task: RankTask,
-    local_date: date,
     reference_at: datetime,
     reference_utc: datetime,
     longest: timedelta,
     weights: RankingWeights,
 ) -> RankExplanation:
-    deadline_state, days_late = _deadline(task, local_date, reference_at, reference_utc)
+    reference_date = reference_at.date()
+    deadline_state, days_late = _deadline(task, reference_date, reference_at, reference_utc)
     if task.estimated_minutes is None:
         fit = 'unknown_duration'
     elif timedelta(minutes=task.estimated_minutes) <= longest:
@@ -125,7 +125,7 @@ def score_task(
 
     stale_weeks = 0
     if task.last_area_completion is not None:
-        stale_weeks = min(4, max(0, (local_date - task.last_area_completion).days // 7))
+        stale_weeks = min(4, max(0, (reference_date - task.last_area_completion).days // 7))
     components = dict(
         priority_score=weights.priority * _PRIORITY[task.priority],
         area_score=weights.area * ((task.area_priority or 3) - 3),
@@ -162,16 +162,26 @@ def rank_tasks(
 ) -> tuple[RankedTask, ...]:
     """Rank eligible tasks against known contiguous free intervals.
 
-    Pass the reference in the owner's zone for local deadline-day labels.
-    Exact deadline and release comparisons always use absolute UTC instants.
+    Pass the effective reference in the owner's zone. Its local date determines
+    deadline-day labels and completion recency. The requested date describes
+    the free intervals and has no actionable fit once it has elapsed.
+    Exact deadline and release comparisons use UTC instants. Task IDs must be unique.
     """
     reference_utc = utc_clock(reference_at)
-    longest = max(
-        (slot.end_at - max(slot.start_at, reference_utc) for slot in free),
-        default=timedelta(),
-    )
-    ranked = (
-        RankedTask(task=task, explanation=score_task(task, local_date, reference_at, reference_utc, longest, weights))
-        for task in tasks if eligible(task, reference_utc)
-    )
+    longest = timedelta()
+    if reference_at.date() <= local_date:
+        longest = max(
+            (slot.end_at - max(slot.start_at, reference_utc) for slot in free),
+            default=timedelta(),
+        )
+
+    seen: set[int] = set()
+    ranked: list[RankedTask] = []
+    for task in tasks:
+        if task.task_id in seen:
+            raise ValueError(f'Task ID {task.task_id} appears more than once')
+        seen.add(task.task_id)
+        if eligible(task, reference_utc):
+            explanation = score_task(task, reference_at, reference_utc, longest, weights)
+            ranked.append(RankedTask(task=task, explanation=explanation))
     return tuple(sorted(ranked, key=_sort_key))

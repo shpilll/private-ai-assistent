@@ -313,3 +313,44 @@ class PlanningEngineTests(unittest.TestCase):
         plan = engine.generate_draft(calendar(zone='Asia/Novosibirsk', reserve=0), [task(due_at=due_at)], now=at(9))
         self.assertEqual(plan.items[0].explanation.deadline_state, 'future')
         self.assertEqual(plan.items[0].due_at, due_at)
+
+    def test_past_day_draft_classifies_both_deadline_types_as_of_owner_today(self):
+        day = calendar(zone='Asia/Novosibirsk', reserve=0)
+        tasks = [task(1, due_date=DAY), task(2, due_at=at(16)), task(3, due_at=at(18))]
+        result = engine.generate_draft(day, tasks, now=at(17, 30))
+        by_id = {item.task_id: item for item in result.items}
+        self.assertEqual(result.reference_at, at(17, 30))
+        self.assertEqual(result.local_date, DAY)
+        self.assertEqual({i: row.explanation.deadline_state for i, row in by_id.items()},
+                         {1: 'overdue', 2: 'overdue', 3: 'due_today'})
+        self.assertEqual({entry.metadata['task_id'] for entry in result.diagnostics if entry.code == 'overdue_task'},
+                         {1, 2})
+        self.assertTrue(all(item.scheduled_start is None for item in result.items))
+
+    def test_past_day_manual_plan_uses_current_local_day_for_untimed_deadlines(self):
+        day = calendar(zone='Asia/Novosibirsk', reserve=0)
+        result = engine.validate_manual_plan(day, [
+            engine.ManualPlacement(task=task(1, due_date=DAY)),
+            engine.ManualPlacement(task=task(2, due_at=at(16))),
+            engine.ManualPlacement(task=task(3, due_date=date(2027, 1, 3))),
+        ], now=at(17, 30))
+        self.assertIsNotNone(result.content)
+        self.assertEqual(result.content.local_date, DAY)
+        self.assertEqual([item.explanation.deadline_state for item in result.content.items],
+                         ['overdue', 'overdue', 'due_today'])
+
+    def test_direct_rank_uses_reference_in_owner_zone_for_past_day_deadlines(self):
+        zone = ZoneInfo('Asia/Novosibirsk')
+        day = calendar(zone=zone.key, reserve=0)
+        ranked = engine.rank_tasks([task(due_date=DAY)], local_date=DAY,
+                                   reference_at=at(17, 30).astimezone(zone), free=day.free)
+        self.assertEqual(ranked[0].explanation.deadline_state, 'overdue')
+        self.assertEqual(ranked[0].explanation.fit, 'no_contiguous_slot')
+
+    def test_automatic_ranking_and_draft_reject_duplicate_task_ids(self):
+        day = calendar(reserve=0)
+        repeated = [task(1, status='waiting'), task(1)]
+        with self.assertRaisesRegex(ValueError, 'Task ID 1 appears more than once'):
+            engine.rank_tasks(repeated, local_date=DAY, reference_at=at(9), free=day.free)
+        with self.assertRaisesRegex(ValueError, 'Task ID 1 appears more than once'):
+            engine.generate_draft(day, [task(1), task(1)], now=at(9))

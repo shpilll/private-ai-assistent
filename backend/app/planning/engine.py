@@ -322,7 +322,7 @@ def validate_manual_plan(
             errors.append(_task_diagnostic('ineligible_task', 'The task status prevents this placement', task.task_id))
             continue
 
-        explanation = score_task(task, calendar.local_date, reference, capacity.reference, longest, weights)
+        explanation = score_task(task, reference, capacity.reference, longest, weights)
         if not timed:
             if not placeable:
                 notes.append(_task_diagnostic(
