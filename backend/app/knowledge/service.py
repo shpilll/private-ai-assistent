@@ -76,9 +76,10 @@ class CommandPolicy:
     outcome: Outcome
 
 
-def acquire_core_lock(session: Session) -> None:
-    """Acquire before reading proposal, policy, or target rows for a command."""
-    session.execute(text("SELECT pg_advisory_xact_lock(1731186511, 1)"))
+def acquire_core_lock(session: Session, *, shared: bool = False) -> None:
+    """Serialize mutations and let read-only snapshots share the same lock."""
+    function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    session.execute(text(f"SELECT {function}(1731186511, 1)"))
 
 
 def resource_etag(row):

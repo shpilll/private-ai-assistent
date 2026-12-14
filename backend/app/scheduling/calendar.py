@@ -10,30 +10,39 @@ from fastapi import HTTPException
 from app.scheduling.schemas import AvailabilityView, Diagnostic, EventView, Interval
 
 
-def _local_midnight(day: date, zone: ZoneInfo) -> datetime:
-    wall = datetime.combine(day, time.min, tzinfo=zone)
-    midnight = wall.astimezone(UTC)
-    roundtrip = midnight.astimezone(zone)
-    if roundtrip.date() == day and roundtrip.time() == time.min:
-        return midnight
+def _local_midnight(day: date, zone: ZoneInfo) -> tuple[datetime, bool]:
+    wall = datetime.combine(day, time.min)
+    first = wall.replace(tzinfo=zone).astimezone(UTC)
+    second = wall.replace(tzinfo=zone, fold=1).astimezone(UTC)
+    if first.astimezone(zone).replace(tzinfo=None) == wall:
+        # Some fallbacks revisit the previous date after midnight has already occurred.
+        disjoint = (first != second and second.astimezone(zone).replace(tzinfo=None) == wall
+                    and (second - datetime.resolution).astimezone(zone).date() < day)
+        return first, disjoint
+
     # A clock change can skip midnight. Find the first real instant of the
     # new local date between the offsets on either side of the change.
-    low, high = sorted((midnight, wall.replace(fold=1).astimezone(UTC)))
-    while high - low > timedelta(microseconds=1):
+    low, high = sorted((first, second))
+    while high - low > datetime.resolution:
         middle = low + (high - low) // 2
         if middle.astimezone(zone).date() < day:
             low = middle
         else:
             high = middle
-    return high
+    return high, False
 
 
 def day_window(day: date, zone: ZoneInfo) -> Interval:
     try:
-        start = _local_midnight(day, zone)
-        end = _local_midnight(day + timedelta(days=1), zone)
+        start, start_disjoint = _local_midnight(day, zone)
+        end, end_disjoint = _local_midnight(day + timedelta(days=1), zone)
     except (OverflowError, ValueError) as exc:
         raise HTTPException(422, 'Local date is outside the supported datetime range') from exc
+    if start_disjoint or end_disjoint:
+        raise HTTPException(422, detail=Diagnostic(
+            code='disjoint_local_day', message='This local date spans disjoint intervals in the selected timezone',
+            metadata={'local_date': day.isoformat(), 'timezone': zone.key},
+        ).model_dump(mode='json'))
     if end <= start:
         raise HTTPException(422, detail=Diagnostic(
             code='nonexistent_local_day', message='This local date does not exist in the selected timezone',

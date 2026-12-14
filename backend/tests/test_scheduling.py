@@ -430,3 +430,80 @@ class SchedulingTests(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             Interval(start_at='2027-01-02T10:00:00Z', end_at='2027-01-02T09:00:00Z')
+
+    def test_calendar_snapshot_cannot_combine_old_events_with_new_free_time(self):
+        from queue import Queue
+        from threading import Event as ThreadEvent
+        from time import monotonic
+
+        from sqlalchemy import event as sqlalchemy_event, text
+
+        from app.scheduling.schemas import AvailabilityBatch, EventInput
+        from app.scheduling.service import ScheduleService
+
+        self.zone()
+        events_read = ThreadEvent()
+        continue_read = ThreadEvent()
+        writer_backend = Queue()
+        start, end = '2027-01-02T09:00:00Z', '2027-01-02T10:00:00Z'
+
+        def pause_between_calendar_queries(conn, cursor, statement, params, context, executemany):
+            if statement.startswith('SELECT') and f'FROM {self.schema}.scheduling_events' in statement:
+                events_read.set()
+                if not continue_read.wait(timeout=10):
+                    raise RuntimeError('Calendar test did not release its reader')
+
+        def add_event_then_availability():
+            with Session(self.engine) as session:
+                writer_backend.put(session.scalar(text('SELECT pg_backend_pid()')))
+                service = ScheduleService(session)
+                owner = _issue_owner_context()
+                service.create_event(EventInput(title='Appointment', start_at=start, end_at=end), context=owner)
+                service.create_availability(AvailabilityBatch(entries=[timed('free', start, end)]), context=owner)
+
+        sqlalchemy_event.listen(self.engine, 'after_cursor_execute', pause_between_calendar_queries)
+        self.addCleanup(sqlalchemy_event.remove, self.engine, 'after_cursor_execute', pause_between_calendar_queries)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reader = pool.submit(self.calendar)
+            try:
+                self.assertTrue(events_read.wait(timeout=5))
+                writer = pool.submit(add_event_then_availability)
+                pid = writer_backend.get(timeout=5)
+                deadline = monotonic() + 5
+                with self.engine.connect() as observer:
+                    while not writer.done():
+                        blocked = observer.scalar(text('''
+                            SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                                           AND NOT granted AND pid = :pid)
+                        '''), {'pid': pid})
+                        if blocked:
+                            break
+                        self.assertLess(monotonic(), deadline, 'Writer neither completed nor waited on the calendar read')
+                        continue_read.wait(timeout=0.01)
+            finally:
+                continue_read.set()
+            snapshot = reader.result(timeout=5)
+            writer.result(timeout=5)
+
+        self.assertEqual(snapshot['free'], [])
+        self.assertEqual(snapshot['events'], [])
+        self.assertEqual(snapshot['availability'], [])
+        current = self.calendar()
+        self.assertEqual(current['free'], [])
+        self.assertEqual(len(current['events']), 1)
+        self.assertEqual(len(current['availability']), 1)
+
+    def test_disjoint_local_dates_reject_both_sides_of_midnight_rollback(self):
+        zone = 'America/St_Johns'
+        self.zone(zone)
+        for day in ('2009-10-31', '2009-11-01'):
+            with self.subTest(day=day):
+                response = self.request('GET', SCHEDULE, params=day_query(day), expected=422)
+                detail = response.json()['detail']
+                self.assertEqual(detail['code'], 'disjoint_local_day')
+                self.assertEqual(detail['metadata'], {'local_date': day, 'timezone': zone})
+                self.submit({'state': 'free', 'local_date': day}, expected=422)
+
+        self.zone('America/Havana')
+        ordinary = self.calendar('2027-11-07')
+        self.assertEqual(ordinary['window'], interval('2027-11-07T04:00:00Z', '2027-11-08T05:00:00Z'))

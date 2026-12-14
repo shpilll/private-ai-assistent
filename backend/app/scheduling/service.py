@@ -237,6 +237,10 @@ class ScheduleService:
 
     def _range(self, start: date, end: date) -> tuple[list[date], list[Interval], SchedulingSettings, ZoneInfo]:
         days = local_dates(start, end)
+        # Read all inputs before another owner mutation can change the snapshot.
+        # A caller that also writes acquires the exclusive core lock first.
+        with self.session.no_autoflush:
+            acquire_core_lock(self.session, shared=True)
         settings = self._settings()
         zone = self._zone(settings)
         return days, [day_window(day, zone) for day in days], settings, zone
