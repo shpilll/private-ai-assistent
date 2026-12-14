@@ -2,14 +2,18 @@
 import os
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from app.approvals.schemas import Decision
+from app.approvals.service import ProposalService
 from app.db.database import database_url
+from app.policy import Action, Origin, _issue_owner_context, issue_scoped_context
 
 
 SEEDS = {
@@ -208,3 +212,172 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(IntegrityError) as raised, self.engine.begin() as conn:
             conn.execute(insert_receipt, {"request": applied_request_id})
         self.assertEqual(raised.exception.orig.diag.constraint_name, "workflow_receipts_pkey")
+
+    def test_fresh_phase3_schema_enforces_calendar_and_plan_invariants(self):
+        command.upgrade(self.config, "head")
+        indexes = {
+            "scheduling_events": {"ix_scheduling_events_start_at": ["start_at"],
+                                  "ix_scheduling_events_end_at": ["end_at"]},
+            "scheduling_availability": {"ix_scheduling_availability_start_at": ["start_at"],
+                                        "ix_scheduling_availability_end_at": ["end_at"]},
+        }
+        for table, expected in indexes.items():
+            with self.subTest(table=table):
+                actual = {index["name"]: index["column_names"] for index in inspect(self.engine).get_indexes(table)}
+                self.assertEqual(actual, expected)
+
+        with self.engine.begin() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM scheduling_settings").one(),
+                             (1, None, None, None, 1))
+            self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                             "0012_plan_proposals")
+            conn.exec_driver_sql("""
+                INSERT INTO scheduling_events (title, start_at) VALUES ('Open end', '2027-01-03T10:00:00Z');
+                INSERT INTO scheduling_availability (state, start_at, end_at) VALUES
+                    ('free', '2027-01-03T09:00:00Z', '2027-01-03T11:00:00Z');
+                INSERT INTO daily_plans (local_date, timezone, revision, status, captured_context, content, approved_at)
+                VALUES ('2027-01-03', 'UTC', 1, 'active', '{}', '{}', now()),
+                       ('2027-01-03', 'UTC', 2, 'draft', '{}', '{}', NULL),
+                       ('2027-01-04', 'UTC', 1, 'active', '{}', '{}', now());
+                INSERT INTO proposals (id, request_id, origin, actor, allowed_actions, allowed_area_ids, operation,
+                                       target_id, payload, reason, expected_versions, status, created_at, expires_at,
+                                       decided_at, result_plan_id)
+                VALUES (gen_random_uuid(), gen_random_uuid(), 'owner_http', 'owner', '[]', '[]', 'plan_activate',
+                        1, '{}', 'review', '{}', 'approved', now(), now() + interval '10 minutes', now(), 1);
+                INSERT INTO workflow_receipts (origin, request_id, digest, proposal_digest, proposal_id)
+                SELECT origin, request_id, repeat('a', 64), repeat('b', 64), id FROM proposals
+            """)
+
+        invalid_writes = (
+            ("scheduling_settings_singleton", "INSERT INTO scheduling_settings (id) VALUES (2)"),
+            ("scheduling_settings_daily_limit", "UPDATE scheduling_settings SET daily_limit_minutes = 0"),
+            ("scheduling_settings_reserve", "UPDATE scheduling_settings SET reserve_minutes = -1"),
+            ("scheduling_event_interval", "UPDATE scheduling_events SET end_at = start_at"),
+            ("scheduling_availability_interval", "UPDATE scheduling_availability SET start_at = end_at"),
+            ("scheduling_availability_date_zone", "UPDATE scheduling_availability SET local_date = '2027-01-03'"),
+            ("daily_plans_one_active", "UPDATE daily_plans SET status = 'active', approved_at = now() WHERE id = 2"),
+            ("daily_plans_date_revision", "UPDATE daily_plans SET revision = 1 WHERE id = 2"),
+            ("daily_plans_approval_time", "UPDATE daily_plans SET approved_at = NULL WHERE id = 1"),
+            ("daily_plans_close_time", "UPDATE daily_plans SET status = 'closed' WHERE id = 1"),
+            ("proposal_origin", "UPDATE proposals SET origin = 'agent'"),
+            ("proposal_area", "UPDATE proposals SET area_id = 1"),
+            ("proposal_result", "UPDATE proposals SET result_plan_id = 2"),
+            ("receipt_origin", "UPDATE workflow_receipts SET proposal_digest = NULL"),
+        )
+        for constraint, sql in invalid_writes:
+            with self.subTest(constraint=constraint):
+                with self.assertRaises(IntegrityError) as raised, self.engine.begin() as conn:
+                    conn.exec_driver_sql(sql)
+                self.assertEqual(raised.exception.orig.diag.constraint_name, constraint)
+
+        with self.assertRaisesRegex(RuntimeError, "restore a verified pre-upgrade backup"):
+            command.downgrade(self.config, "0009_proposal_snapshot")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                             "0012_plan_proposals")
+            self.assertEqual(conn.exec_driver_sql(
+                "SELECT local_date::text, revision FROM daily_plans WHERE status = 'active' ORDER BY local_date"
+            ).all(), [("2027-01-03", 1), ("2027-01-04", 1)])
+            self.assertEqual(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one(), 1)
+
+    def test_phase2_upgrade_preserves_prior_rows_and_exact_sealed_approval_replays(self):
+        command.upgrade(self.config, "0009_proposal_snapshot")
+        # Captured after submit and approve in the original Phase 2 API at 0009.
+        # The dependency xmins are historical parts of the already approved seal.
+        proposal_id = UUID("e7e19a3c-33b6-434c-92b8-691c354947c2")
+        request_id = UUID("10000000-0000-4000-8000-000000000001")
+        digest = "6b1b75d4fe8ee487055162b32788f54f149299758c37bfc930e76d69b6a5d786"
+        seal = "b33be626959a4687ff1a049d62cb161326320e97cb58b2d2c328d51056ba0b18"
+        reason = "Fixture owner review"
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("""
+                UPDATE categories SET title = 'Edited area', strategic_priority = 2, autonomy_level = 'L0', active = false
+                WHERE id = 4;
+                INSERT INTO categories (title, strategic_priority, autonomy_level) VALUES ('Owner area', 1, 'L1');
+                INSERT INTO goals (title, category_id, success_criteria) VALUES ('Goal', 4, 'Saved outcome');
+                INSERT INTO projects (title, category_id, goal_id) VALUES ('Project', 4, 1);
+                INSERT INTO tasks (title, category_id, project_id, goal_id, due_date, estimated_minutes,
+                                   source, status, version)
+                VALUES ('Approved task', 4, 1, 1, '2027-01-03', 45, 'approved_proposal', 'in_progress', 2);
+                INSERT INTO tasks (title, category_id, due_at, status, completed_at)
+                VALUES ('Other task', 2, '2027-01-04T10:00:00+07:00', 'done', '2027-01-04T09:30:00+07:00');
+                INSERT INTO task_status_history (task_id, from_status, to_status) VALUES (1, 'todo', 'in_progress');
+                INSERT INTO pending_deletions (id, task_id, version, expires_at)
+                SELECT gen_random_uuid(), id, xmin::text, now() + interval '10 minutes' FROM tasks WHERE id = 1;
+                INSERT INTO notes (title, body, project_id, revision, index_state, profile)
+                VALUES ('Note', 'Note body', 1, 2, 'ready', 'fixture-profile');
+                INSERT INTO documents (title, body, category_id, revision, index_state, profile)
+                VALUES ('Document', 'Document body', 4, 3, 'ready', 'fixture-profile');
+                INSERT INTO chunks (note_id, document_id, start, text, embedding) VALUES
+                    (1, NULL, 0, 'Note body', array_fill(0.25::real, ARRAY[1536])::vector),
+                    (NULL, 1, 0, 'Document body', array_fill(-0.25::real, ARRAY[1536])::vector);
+                INSERT INTO conversations (id, title) VALUES (gen_random_uuid(), 'Saved chat');
+                INSERT INTO chat_turns (conversation_id, request_id, prompt, result)
+                SELECT id, gen_random_uuid(), 'hello', '{"reply":"Saved reply"}' FROM conversations;
+                INSERT INTO operation_audit (request_id, origin, actor_class, operation, object_type, object_id,
+                                             result, occurred_at)
+                VALUES ('81226481-4a3f-4d5c-810b-e91f9924153e', 'approval', 'approval_executor', 'task_create',
+                        'task', 1, 'applied', '2026-12-14T19:02:26.777670Z')
+            """)
+            payload = """{"title":"Approved task","due_at":null,"status":"todo","goal_id":1,"due_date":"2027-01-03",
+                          "priority":"normal","project_id":1,"category_id":4,"description":"","deferred_until":null,
+                          "waiting_reason":null,"estimated_minutes":45}"""
+            conn.execute(text("""
+                INSERT INTO proposals (id, request_id, origin, actor, allowed_actions, allowed_area_ids, operation,
+                                       area_id, payload, reason, expected_versions, status, created_at, expires_at,
+                                       decided_at, result_task_id)
+                VALUES (:id, :request, 'agent', 'migration-fixture', '["task_create"]', '[4]', 'task_create', 4,
+                        CAST(:payload AS jsonb),
+                        :reason, '{"goals/1":"11274","projects/1":"11274","categories/4":"11274"}', 'approved',
+                        '2026-12-14T19:02:26.765465Z', '2026-12-14T19:12:26.765465Z',
+                        '2026-12-14T19:02:26.809217Z', 1)
+            """), {"id": proposal_id, "request": request_id, "reason": reason, "payload": payload})
+            conn.execute(text("""
+                INSERT INTO workflow_receipts (origin, request_id, digest, scenario_key, proposal_id, proposal_digest)
+                VALUES ('agent', :request, :digest, 'd391e13b59fe600d46be99218566be616a7adecab1441110b9fd3825685b7da0',
+                        :id, :seal)
+            """), {"id": proposal_id, "request": request_id, "digest": digest, "seal": seal})
+            tables = (
+                "categories", "goals", "projects", "tasks", "task_status_history", "pending_deletions", "notes",
+                "documents", "chunks", "conversations", "chat_turns", "operation_audit", "proposals",
+            )
+            snapshots = {
+                table: conn.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").scalars().all()
+                for table in tables
+            }
+            receipts = conn.exec_driver_sql("SELECT * FROM workflow_receipts").all()
+
+        command.upgrade(self.config, "head")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                             "0012_plan_proposals")
+            self.assertIsNone(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one())
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
+            self.assertTrue(conn.exec_driver_sql("""
+                SELECT p.version = t.xmin::text FROM pending_deletions p JOIN tasks t ON t.id = p.task_id
+            """).scalar_one())
+            self.assertEqual(conn.exec_driver_sql("""
+                SELECT note_id, document_id, vector_dims(embedding) FROM chunks
+                ORDER BY embedding <=> array_fill(0.25::real, ARRAY[1536])::vector
+            """).all(), [(1, None, 1536), (None, 1, 1536)])
+
+        context = issue_scoped_context(origin=Origin.AGENT, actor="migration-fixture", request_id=request_id,
+                                       allowed_actions=[Action.TASK_CREATE], allowed_area_ids=[4])
+        values = {"title": "Approved task", "category_id": 4, "project_id": 1, "goal_id": 1,
+                  "due_date": "2027-01-03", "estimated_minutes": 45}
+        with Session(self.engine) as session:
+            service = ProposalService(session)
+            replay = service.submit(Action.TASK_CREATE, context=context, values=values, reason=reason)
+            self.assertEqual((replay.status, replay.proposal_id, replay.task_id), ("pending", proposal_id, None))
+            saved = service.decide(proposal_id, Decision.APPROVE, context=_issue_owner_context())
+            self.assertEqual(saved.status, "approved")
+            self.assertEqual(saved.model_dump(mode="json")["result"], {"task_id": 1})
+
+        with self.engine.connect() as conn:
+            for table, rows in snapshots.items():
+                with self.subTest(table=table):
+                    record = "to_jsonb(t) - 'result_plan_id'" if table == "proposals" else "to_jsonb(t)"
+                    self.assertEqual(conn.exec_driver_sql(
+                        f"SELECT {record} FROM {table} t ORDER BY id"
+                    ).scalars().all(), rows)
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)

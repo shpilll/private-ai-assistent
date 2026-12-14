@@ -8,7 +8,7 @@ A single-user workspace for turning personal notes into answers and tasks. Uploa
 
 ## Run locally
 
-**Upgrading an existing installation?** Follow the [Phase 2 upgrade runbook](docs/lifeos/migration-phase2.md) before starting the candidate against your existing database. Preserve the running `0006` API image and take a database backup. Rehearse the upgrade to `0009` on an isolated restore and verify owner login. The API applies migrations automatically at startup. Installations still on `0005_chat` start with the [Phase 1 upgrade](docs/lifeos/migration.md).
+**Upgrading an existing installation?** If the database is on `0009_proposal_snapshot`, use the [Phase 3 upgrade runbook](docs/lifeos/migration-phase3.md). Preserve the running Phase 2 image and take a database backup. Rehearse the upgrade to `0012_plan_proposals` on an isolated restore and verify owner login before starting the candidate. The API applies migrations automatically at startup. Earlier installations start with the [Phase 1 upgrade](docs/lifeos/migration.md) from `0005_chat` or the [Phase 2 upgrade](docs/lifeos/migration-phase2.md) from `0006_lifeos_core`.
 
 ### Fresh install
 
@@ -22,7 +22,7 @@ docker compose up --build -d --wait
 
 Open the [web app](http://127.0.0.1:8000/), the [knowledge base](http://127.0.0.1:8000/#knowledge/notes), or the [interactive API reference](http://127.0.0.1:8000/docs). Compose serves the built frontend and the API on the same loopback address. PostgreSQL runs on the internal Compose network. On startup the API applies the migrations, including the pgvector extension.
 
-**Without an API key**, you can create and link records, upload documents, and run the integration suite. **With an OpenRouter key**, you can index documents, search by meaning, generate answers with sources, and use tools in chat. When the browser prompts for credentials, enter `owner` as the username and your owner token as the password. API clients can send `Authorization: Bearer <owner-token>`. Basic-authenticated writes require a same-origin browser request. Only the two health checks are public.
+**Without an API key**, you can create and link records, upload documents, use the scheduling and daily planning API, and run the integration suite. **With an OpenRouter key**, you can index documents, search by meaning, generate answers with sources, and use tools in chat. When the browser prompts for credentials, enter `owner` as the username and your owner token as the password. API clients can send `Authorization: Bearer <owner-token>`. Basic-authenticated writes require a same-origin request. Only the two health checks are public.
 
 ### Try it with a sample document
 
@@ -76,6 +76,7 @@ flowchart LR
 | Read-only turns | New chat and agent turns expose `get_tasks`, `get_projects`, and `search_knowledge`. The app streams or returns the result without saving or indexing the prompt, reply, or tool results. The chat creation endpoint still saves an empty conversation record. |
 | Legacy replay and decisions | Previously saved turns remain readable. Send the original message and `request_id` to replay a saved turn without calling the model. An owner may still resolve an existing legacy task deletion request. It expires ten minutes after creation, and approval checks the task version. |
 | Scoped task workflows | Trusted backend callers can submit task commands under area policy and explicit grants. The owner reviews pending proposals through the API. Chat and agent tool turns retain read-only access. |
+| Daily planning | The calendar computes known free time from explicit availability and events in the owner's chosen zone. The deterministic planner ranks existing tasks and creates editable drafts. The owner can approve a revision through the same proposal system used for tasks. |
 | Separate provider interfaces | Embeddings, answer generation, and tool calling have separate Python protocols. A different chat adapter can reuse the existing embeddings. The index profile includes the embedding provider, model, dimensions, and chunking version. |
 
 The worker splits text into chunks of up to 1,200 characters with a 160-character overlap. Search ranks eligible passages by cosine distance and can filter by category or source type. Chat history lives outside the vector index. The streaming model can receive up to eight previously saved turns from the selected conversation, with text length limits. New turns are independent of one another. The configured AI provider receives the current prompt and relevant tool results. Task results carry IDs, titles, statuses and deadlines. Project results carry IDs, titles and statuses. See [the owner core API](docs/lifeos/core.md) for confirmation requirements on direct operations.
@@ -93,7 +94,8 @@ The [Swagger UI](http://127.0.0.1:8000/docs) includes request schemas and lets y
 | Search and answer | `POST /api/rag/search` returns matching passages. `POST /api/rag/ask` returns an answer and sources. Both accept `question`, `limit`, and optional `kind` and `category_id`. |
 | Stream chat | `POST /api/chats` creates an empty conversation. List conversations with `GET /api/chats` or read one at `GET /api/chats/{id}`. Send a `message` and UUID `request_id` to `POST /api/chats/{id}/messages`. Each NDJSON line contains a `delta`, `tool`, `done`, or `error` event. `tool` reports a supported tool. New `done` events carry a transient reply with an empty `confirmations` array. A request ID for a saved turn replays only with the original message. Retrying a new turn runs it again. |
 | Run one agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply and tool results, with an empty `confirmations` array. Use `POST /api/agent/confirmations/{action_id}` with `{"confirm":true}` or `{"confirm":false}` only to resolve an existing legacy request. |
-| Review and decide on proposals | `GET /api/proposals` lists proposals. `GET /api/proposals/{id}` reads one. After reviewing it, the owner can `POST` to `/{id}/approve` or `/{id}/reject` under `/api/proposals`. See the [Phase 2 policy and API contract](docs/lifeos/phase2.md) for authentication, replay and conflicts. |
+| Manage schedules and plans | Choose an IANA zone at `/api/schedule/settings`. Record commitments at `/api/events` and availability at `/api/availability`. Read `/api/schedule` and draft, revise and review plans at `/api/plans/{local_date}`. See the [Phase 3 API contract and example](docs/lifeos/phase3.md). |
+| Review and decide on proposals | `GET /api/proposals` lists task and plan proposals. `GET /api/proposals/{id}` reads one. After review, the owner can `POST` to `/{id}/approve` or `/{id}/reject` under `/api/proposals`. See the [Phase 2 policy and API contract](docs/lifeos/phase2.md). |
 
 For example, send `{"title":"Water the apple trees","priority":"high"}` to `POST /api/tasks`. The task starts in `todo`. Send `{"status":"done"}` to `PATCH /api/tasks/{id}` using the returned ID. The intermediate status is `in_progress`.
 
@@ -151,7 +153,9 @@ The liveness endpoint at `GET /health/live` checks that the API can handle reque
 | Location | Responsibility |
 | --- | --- |
 | [backend/app/knowledge](backend/app/knowledge) | Resource routes and Pydantic schemas |
-| [backend/app/approvals](backend/app/approvals) | Scoped workflow submission and owner proposal decisions |
+| [backend/app/approvals](backend/app/approvals) | Scoped task workflows and owner decisions for task and plan proposals |
+| [backend/app/scheduling](backend/app/scheduling) | Owner calendar, zone and availability |
+| [backend/app/planning](backend/app/planning) | Deterministic ranking and placement, daily revision storage and conflict validation |
 | [backend/app/db](backend/app/db) | ORM models, repositories, vector search, and confirmation state |
 | [backend/app/rag](backend/app/rag) | Chunking, indexing worker, retrieval, and provider implementations |
 | [backend/app/rag/wiring.py](backend/app/rag/wiring.py) | Adapter selection for embeddings, generation, and tool calling |
