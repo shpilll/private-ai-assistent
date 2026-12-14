@@ -1,0 +1,105 @@
+"""Local day boundaries and conservative calendar interval arithmetic."""
+
+from collections import Counter, defaultdict
+from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from app.scheduling.schemas import AvailabilityView, Diagnostic, EventView, Interval
+
+
+def _local_midnight(day: date, zone: ZoneInfo) -> datetime:
+    wall = datetime.combine(day, time.min, tzinfo=zone)
+    midnight = wall.astimezone(UTC)
+    roundtrip = midnight.astimezone(zone)
+    if roundtrip.date() == day and roundtrip.time() == time.min:
+        return midnight
+    # A clock change can skip midnight. Find the first real instant of the
+    # new local date between the offsets on either side of the change.
+    low, high = sorted((midnight, wall.replace(fold=1).astimezone(UTC)))
+    while high - low > timedelta(microseconds=1):
+        middle = low + (high - low) // 2
+        if middle.astimezone(zone).date() < day:
+            low = middle
+        else:
+            high = middle
+    return high
+
+
+def day_window(day: date, zone: ZoneInfo) -> Interval:
+    try:
+        start = _local_midnight(day, zone)
+        end = _local_midnight(day + timedelta(days=1), zone)
+    except (OverflowError, ValueError) as exc:
+        raise HTTPException(422, 'Local date is outside the supported datetime range') from exc
+    if end <= start:
+        raise HTTPException(422, detail=Diagnostic(
+            code='nonexistent_local_day', message='This local date does not exist in the selected timezone',
+            metadata={'local_date': day.isoformat(), 'timezone': zone.key},
+        ).model_dump(mode='json'))
+    return Interval(start_at=start, end_at=end)
+
+
+def local_dates(start: date, end: date) -> list[date]:
+    days = (end - start).days + 1
+    if not 1 <= days <= 31:
+        raise HTTPException(422, 'Use an inclusive range of 1 to 31 local days in chronological order')
+    return [start + timedelta(days=i) for i in range(days)]
+
+
+def interval_json(start: datetime, end: datetime) -> dict:
+    return Interval(start_at=start, end_at=end).model_dump(mode='json')
+
+
+def capacity_for_day(
+    window: Interval, events: list[EventView], availability: list[AvailabilityView],
+) -> tuple[list[Interval], list[Interval], list[Diagnostic]]:
+    """Sweep the clipped half-open intervals in UTC with busy taking precedence."""
+    changes: dict[datetime, Counter] = defaultdict(Counter)
+    changes[window.start_at]
+    changes[window.end_at]
+    diagnostics: list[Diagnostic] = []
+
+    def mark(state: str, start: datetime, end: datetime):
+        start = max(start, window.start_at)
+        end = min(end, window.end_at)
+        changes[start][state] += 1
+        changes[end][state] -= 1
+
+    for row in availability:
+        mark(row.state, row.start_at, row.end_at)
+
+    fixed: list[EventView] = []
+    for row in events:
+        if row.end_at is None:
+            mark('unknown', row.start_at, window.end_at)
+            diagnostics.append(Diagnostic(
+                code='open_ended_event', message='The rest of the start day has uncertain capacity',
+                metadata={'event_id': row.id, **interval_json(row.start_at, window.end_at)},
+            ))
+            continue
+        mark('busy', row.start_at, row.end_at)
+        fixed = [previous for previous in fixed if previous.end_at > row.start_at]
+        for previous in fixed:
+            diagnostics.append(Diagnostic(
+                code='overlapping_events', message='Two scheduled events overlap',
+                metadata={'event_ids': [previous.id, row.id], **interval_json(
+                    max(row.start_at, window.start_at), min(previous.end_at, row.end_at, window.end_at),
+                )},
+            ))
+        fixed.append(row)
+
+    free: list[Interval] = []
+    unknown: list[Interval] = []
+    active: Counter = Counter()
+    for start, end in pairwise(sorted(changes)):
+        active.update(changes[start])
+        if active['busy']:
+            continue
+        segments = free if active['free'] and not active['unknown'] else unknown
+        if segments and segments[-1].end_at == start:
+            start = segments.pop().start_at
+        segments.append(Interval(start_at=start, end_at=end))
+    return free, unknown, diagnostics

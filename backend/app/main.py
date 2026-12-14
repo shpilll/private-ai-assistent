@@ -16,6 +16,7 @@ from app.knowledge.routes import router
 from app.rag.providers import ProviderError
 from app.rag.wiring import open_providers
 from app.rag.routes import router as rag_router
+from app.scheduling.routes import router as scheduling_router
 
 from app.security import OwnerAuthMiddleware
 
@@ -50,6 +51,7 @@ app.include_router(rag_router)
 app.include_router(agent_router)
 app.include_router(approvals_router)
 app.include_router(chat_router)
+app.include_router(scheduling_router)
 
 
 @app.exception_handler(ProviderError)
