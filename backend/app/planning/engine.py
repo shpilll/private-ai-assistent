@@ -199,8 +199,19 @@ def _summarize(
         if overdue:
             diagnostics.append(_task_diagnostic('overdue_task', 'The task deadline has passed', item.task_id))
         after_deadline = False
+        short_slot = False
         if item.scheduled_start is not None and item.scheduled_end is not None:
-            scheduled += item.scheduled_end - item.scheduled_start
+            elapsed = item.scheduled_end - item.scheduled_start
+            scheduled += elapsed
+            if item.estimated_minutes is not None:
+                shortfall = timedelta(minutes=item.estimated_minutes) - elapsed
+                short_slot = shortfall > _ZERO
+                if short_slot:
+                    diagnostics.append(Diagnostic(
+                        code='slot_estimate_shortfall', message='The scheduled slot is shorter than the task estimate',
+                        metadata={'task_id': item.task_id, 'estimated_minutes': item.estimated_minutes,
+                                  'scheduled_minutes': _minutes(elapsed), 'shortfall_minutes': _minutes(shortfall)},
+                    ))
             after_deadline = (
                 item.scheduled_end > item.due_at if item.due_at is not None
                 else item.due_date is not None and calendar.local_date > item.due_date
@@ -209,11 +220,11 @@ def _summarize(
                 diagnostics.append(_task_diagnostic(
                     'slot_after_deadline', 'The scheduled slot ends after the task deadline', item.task_id,
                 ))
-        if item.explanation.urgent and (item.scheduled_end is None or after_deadline and not overdue):
+        if item.explanation.urgent and (item.scheduled_end is None or short_slot or (after_deadline and not overdue)):
             urgent_unmet.append(item.task_id)
     if urgent_unmet:
         diagnostics.append(Diagnostic(
-            code='urgent_overload', message='Some urgent tasks lack a slot that meets their deadline',
+            code='urgent_overload', message='Some urgent tasks have missing, short, or late slots',
             metadata={'task_ids': urgent_unmet},
         ))
 

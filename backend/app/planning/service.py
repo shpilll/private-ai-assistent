@@ -48,6 +48,17 @@ def _confirm(tag: str, if_match: str | None) -> None:
         raise HTTPException(412, 'If-Match must be the exact current strong resource ETag')
 
 
+def elapsed_slot_diagnostics(plan: DailyPlan, *, now: datetime) -> tuple[Diagnostic, ...]:
+    """Check timed slots against the live UTC clock, independently of captured inputs."""
+    clock = utc_clock(now)
+    content = DraftContent.model_validate(plan.content)
+    return tuple(
+        Diagnostic(code='slot_elapsed', message='The scheduled slot has ended',
+                   metadata={'task_id': item.task_id, 'scheduled_end': item.scheduled_end.isoformat()})
+        for item in content.items if item.scheduled_end is not None and item.scheduled_end <= clock
+    )
+
+
 @dataclass(frozen=True)
 class _PlanInputs:
     calendar: CalendarDay
@@ -126,7 +137,8 @@ class PlanService:
                            metadata={'detail': error.detail}),
             ))
 
-        diagnostics = self._dependency_changes(captured.dependencies, current.dependencies)
+        diagnostics = list(current.calendar.diagnostics)
+        diagnostics.extend(self._dependency_changes(captured.dependencies, current.dependencies))
         for item in content.items:
             task = current.tasks.get(item.task_id)
             if task is None:

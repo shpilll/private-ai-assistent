@@ -226,6 +226,29 @@ class PlanningEngineTests(unittest.TestCase):
         self.assertEqual(result.content.metrics.scheduled_minutes, 30)
         self.assertIn('unknown_task_duration', codes(result))
 
+    def test_short_manual_slot_reports_urgent_estimate_shortfall_with_actual_minutes(self):
+        day = calendar(free=[(at(9), at(9, 15))], reserve=0)
+        for estimate, expected_shortfall in ((90, 80), (10, 0)):
+            with self.subTest(estimate=estimate):
+                result = engine.validate_manual_plan(day, [engine.ManualPlacement(
+                    task=task(estimated_minutes=estimate, due_at=at(9, 15)),
+                    scheduled_start=at(9), scheduled_end=at(9, 10),
+                )], now=at(9))
+                self.assertIsNotNone(result.content)
+                self.assertEqual(result.content.items[0].estimated_minutes, estimate)
+                self.assertEqual(result.content.metrics.scheduled_minutes, 10)
+                self.assertEqual(result.content.metrics.remaining_budget_minutes, 5)
+                diagnostics = {entry.code: entry.metadata for entry in result.diagnostics}
+                self.assertNotIn('slot_after_deadline', diagnostics)
+                if expected_shortfall:
+                    self.assertEqual(diagnostics.get('slot_estimate_shortfall'), {
+                        'task_id': 1, 'estimated_minutes': 90, 'scheduled_minutes': 10, 'shortfall_minutes': 80,
+                    })
+                    self.assertEqual(diagnostics.get('urgent_overload'), {'task_ids': [1]})
+                else:
+                    self.assertNotIn('slot_estimate_shortfall', diagnostics)
+                    self.assertNotIn('urgent_overload', diagnostics)
+
     def test_manual_slots_reject_unknown_busy_fixed_past_and_other_slots(self):
         day = calendar(free=[(at(8), at(10)), (at(11), at(15))],
                        busy=[(at(11), at(12))], events=[event(1, at(13), at(13, 30))], reserve=0)

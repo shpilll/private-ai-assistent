@@ -272,6 +272,62 @@ class PlanApprovalTests(unittest.TestCase):
         self.assertEqual(self.count(Proposal), 1)
         self.assertEqual(self.count(WorkflowReceipt), 1)
 
+    def test_proposal_rejects_a_draft_with_a_fully_elapsed_slot(self):
+        self.free()
+        task = self.task(estimated_minutes=5)
+        draft = self.draft()
+        end = datetime.fromisoformat(draft.json()['items'][0]['scheduled_end'])
+
+        class AtSlotEnd(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return end.astimezone(tz)
+
+        with patch('app.planning.service.datetime', AtSlotEnd), patch('app.approvals.service.datetime', AtSlotEnd):
+            response = self.call('POST', f'{self.revision_path(draft)}/proposal', expected=409, json=REASON,
+                                 headers={'If-Match': draft.headers['ETag']})
+            detail = response.json()['detail']
+            self.assertEqual(detail['code'], 'plan_slots_elapsed')
+            self.assertEqual([(entry['code'], entry['metadata']['task_id']) for entry in detail['diagnostics']],
+                             [('slot_elapsed', task['id'])])
+            self.assertEqual(self.call('GET', self.revision_path(draft)).json(), draft.json())
+        self.assertEqual(self.count(Proposal), 0)
+        self.assertEqual(self.count(WorkflowReceipt), 0)
+        self.call('GET', PLANS, expected=404)
+        self.assertEqual(self.activation_audits(), [])
+
+    def test_approval_conflicts_if_a_slot_elapses_before_proposal_expiry(self):
+        self.free()
+        baseline = self.draft()
+        self.decide(self.propose(baseline))
+        active = self.call('GET', PLANS)
+        self.task(estimated_minutes=5)
+
+        class ReviewClock(datetime):
+            instant = datetime(2035, 1, 2, 9, tzinfo=UTC)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz)
+
+        with patch('app.planning.service.datetime', ReviewClock), patch('app.approvals.service.datetime', ReviewClock):
+            draft = self.draft()
+            proposal = self.propose(draft)
+            expires = self.propose(draft)
+            ReviewClock.instant = datetime.fromisoformat(draft.json()['items'][0]['scheduled_end'])
+            self.assertLess(ReviewClock.instant, datetime.fromisoformat(proposal['expires_at']))
+            terminal = self.decide(proposal, expected=409)
+            self.assertEqual((terminal['status'], terminal['result']), ('conflict', None))
+            self.assertIsNotNone(terminal['decided_at'])
+            ReviewClock.instant = datetime.fromisoformat(proposal['expires_at'])
+            self.assertEqual(self.decide(proposal, expected=409), terminal)
+            self.assertEqual(self.decide(expires, expected=409)['status'], 'expired')
+        self.assertEqual(self.call('GET', f'/api/proposals/{proposal["id"]}').json(), terminal)
+        self.assertEqual(self.call('GET', self.revision_path(draft)).json(), draft.json())
+        self.assertEqual(self.call('GET', PLANS).headers['ETag'], active.headers['ETag'])
+        self.assertEqual(self.call('GET', PLANS).json(), active.json())
+        self.assertEqual([audit[0] for audit in self.activation_audits()], [baseline.json()['id']])
+
     def test_two_concurrent_approvals_have_one_winner_and_one_terminal_conflict(self):
         first = self.propose(self.draft())
         second = self.propose(self.draft())

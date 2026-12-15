@@ -20,7 +20,7 @@ from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.service import CoreCommand, CoreService, acquire_core_lock, resolve_task_area
 from app.planning.models import DailyPlan
 from app.planning.schemas import DraftReplacement, PlanProposalSnapshot
-from app.planning.service import PlanService
+from app.planning.service import PlanService, elapsed_slot_diagnostics
 from app.policy import Action, ExecutionContext, Origin, Outcome, issue_approved_context, issue_scoped_context
 
 _PROPOSAL_TTL = timedelta(minutes=10)
@@ -146,6 +146,7 @@ class ProposalService:
                 self._seal_proposal(
                     context, receipt, action=action, target_id=command.record_id, area_id=area_id,
                     payload=payload, reason=reason, versions=self._versions(command, area_id),
+                    created_at=datetime.now(timezone.utc),
                 )
             self.session.add(receipt)
             return _submission_result(receipt)
@@ -191,23 +192,30 @@ class ProposalService:
                 snapshot = plans.get_draft_for_proposal(
                     context=context, if_match=if_match, local_date=local_date, revision=revision,
                 )
+            plan = self.session.get(DailyPlan, snapshot.plan_id)
+            created_at = datetime.now(timezone.utc)
+            if elapsed := elapsed_slot_diagnostics(plan, now=created_at):
+                raise HTTPException(409, detail={
+                    "code": "plan_slots_elapsed", "message": "Review the draft after scheduled slots end",
+                    "diagnostics": [entry.model_dump(mode="json") for entry in elapsed],
+                })
             receipt = WorkflowReceipt(origin=key[0], request_id=key[1], digest=digest)
             row = self._seal_proposal(
                 context, receipt, action=Action.PLAN_ACTIVATE, target_id=snapshot.plan_id, area_id=None,
-                payload=snapshot.model_dump(mode="json"), reason=reason, versions={},
+                payload=snapshot.model_dump(mode="json"), reason=reason, versions={}, created_at=created_at,
             )
             self.session.add(receipt)
             return _proposal_view(row, datetime.now(timezone.utc))
 
     def _seal_proposal(self, context: ExecutionContext, receipt: WorkflowReceipt, *, action: Action,
                        target_id: int | None, area_id: int | None, payload: dict, reason: str,
-                       versions: dict[str, str]) -> Proposal:
-        now = datetime.now(timezone.utc)
+                       versions: dict[str, str], created_at: datetime) -> Proposal:
         row = Proposal(
             request_id=context.request_id, origin=context.origin.value, actor=context.actor,
             allowed_actions=sorted(context.allowed_actions), allowed_area_ids=sorted(context.allowed_area_ids),
             operation=action.value, target_id=target_id, area_id=area_id, payload=payload,
-            reason=reason, expected_versions=versions, status="pending", created_at=now, expires_at=now + _PROPOSAL_TTL,
+            reason=reason, expected_versions=versions, status="pending",
+            created_at=created_at, expires_at=created_at + _PROPOSAL_TTL,
         )
         self.session.add(row)
         self.session.flush()
@@ -250,15 +258,17 @@ class ProposalService:
             elif (snapshot := self._verified_plan(row, context)) is None:
                 row.status = "conflict"
             else:
-                executor = issue_approved_context(
-                    approver=context, original=context, proposal_id=row.id,
-                    action=Action.PLAN_ACTIVATE, area=None, sensitive=True,
-                )
+                plan = self.session.get(DailyPlan, snapshot.plan_id)
                 approved_at = datetime.now(timezone.utc)
                 if row.expires_at <= approved_at:
                     row.status = "expired"
+                elif elapsed_slot_diagnostics(plan, now=approved_at):
+                    row.status = "conflict"
                 else:
-                    plan = self.session.get(DailyPlan, snapshot.plan_id)
+                    executor = issue_approved_context(
+                        approver=context, original=context, proposal_id=row.id,
+                        action=Action.PLAN_ACTIVATE, area=None, sensitive=True,
+                    )
                     if snapshot.active_base is not None and snapshot.active_base.status == "active":
                         previous = self.session.get(DailyPlan, snapshot.active_base.id)
                         previous.status = "superseded"

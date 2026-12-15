@@ -272,6 +272,7 @@ class DailyPlanTests(unittest.TestCase):
 
         with patch('app.planning.service.datetime', PlanningClock), patch('app.approvals.service.datetime', PlanningClock):
             draft = self.draft()
+            PlanningClock.instant += timedelta(seconds=30)
             proposal = self.propose(draft)
         self.request('POST', '/api/events', expected=201, json={
             'title': 'Outside', 'start_at': '2035-01-04T10:00:00Z', 'end_at': '2035-01-04T11:00:00Z',
@@ -281,9 +282,12 @@ class DailyPlanTests(unittest.TestCase):
             with self.assertRaises(RecordMissing):
                 service.get_draft_for_proposal(draft.json()['id'], context=self.owner,
                                                if_match=draft.headers['ETag'], revision=2)
-        PlanningClock.instant += timedelta(minutes=1)
-        with patch('app.approvals.service.datetime', PlanningClock):
-            self.assertEqual(self.approve(proposal).json()['status'], 'approved')
+        PlanningClock.instant += timedelta(seconds=30)
+        with patch('app.planning.service.datetime', PlanningClock), patch('app.approvals.service.datetime', PlanningClock):
+            approved = self.approve(proposal).json()
+            self.assertEqual(approved['status'], 'approved')
+            PlanningClock.instant += timedelta(minutes=30)
+            self.assertEqual(self.approve(proposal).json(), approved)
         active = self.request('GET', DAY_PATH).json()
         self.assertEqual(active['items'], draft.json()['items'])
         self.assertEqual(active['approved_at'], '2035-01-02T09:01:00Z')
@@ -409,6 +413,26 @@ class DailyPlanTests(unittest.TestCase):
         codes = {entry['code'] for entry in response['diagnostics']}
         self.assertTrue({'events_changed', 'task_missing', 'slot_no_longer_free'} <= codes, response)
         self.assertEqual(self.request('GET', DAY_PATH).json()['items'], draft.json()['items'])
+        self.assertEqual(len(self.audits()), 1)
+
+    def test_live_conflicts_report_unchanged_overlapping_events(self):
+        self.prepare_day()
+        event_ids = []
+        for title, start, end in (
+            ('First booking', START, END),
+            ('Second booking', '2035-01-02T09:15:00Z', '2035-01-02T09:45:00Z'),
+        ):
+            event = self.request('POST', '/api/events', expected=201,
+                                 json={'title': title, 'start_at': start, 'end_at': end}).json()
+            event_ids.append(event['id'])
+        draft = self.draft()
+        self.activate(draft)
+        active = self.request('GET', DAY_PATH)
+
+        diagnostics = self.request('GET', f'{DAY_PATH}/conflicts').json()['diagnostics']
+        self.assertEqual([entry['code'] for entry in diagnostics], ['overlapping_events'])
+        self.assertEqual(diagnostics[0]['metadata']['event_ids'], event_ids)
+        self.assertEqual(self.request('GET', DAY_PATH).headers['ETag'], active.headers['ETag'])
         self.assertEqual(len(self.audits()), 1)
 
     def test_scoped_context_and_generic_records_cannot_write_plans(self):
