@@ -19,8 +19,9 @@ def index_source(store: IndexStore, source: Snapshot, embeddings: Embeddings):
     store.publish(source, profile, chunks)
 
 
-def retrieve(store: IndexStore, embeddings: Embeddings, query):
-    vector, = embeddings.embed([query.question], input_type="query")
+def retrieve(store: IndexStore, embeddings: Embeddings, query, *, embed=None):
+    callback = embeddings.embed if embed is None else embed
+    vector, = callback([query.question], input_type="query")
     matches = store.search(vector, index_profile(embeddings), query.limit, query.category_id, query.kind)
     for match in matches:
         url = f"/api/{match['kind']}/{match['source_id']}"

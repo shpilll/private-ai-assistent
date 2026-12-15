@@ -60,15 +60,23 @@ def registry(engine: Engine, embeddings: Embeddings):
     index = IndexStore(engine)
 
     def listing(model, view):
-        def execute(args):
+        def execute(args, *, budget=None):
+            limit = min(args.limit, budget.max_tool_records) if budget is not None else args.limit
             with Session(engine) as db:
-                rows = CoreService(db, model).list(args.offset, args.limit)
+                rows = CoreService(db, model).list(args.offset, limit)
                 return [view.model_validate(row).model_dump(mode="json") for row in rows]
         return execute
 
+    def search(args, *, budget=None):
+        if budget is None:
+            return retrieve(index, embeddings, args)
+        query = args.model_copy(update={"limit": min(args.limit, budget.max_tool_records)})
+        return retrieve(index, embeddings, query,
+                        embed=lambda inputs, **options: budget.embed(embeddings, inputs, **options))
+
     return {
         "search_knowledge": Tool("Search indexed notes and documents for relevant passages and URLs.",
-                                 Search, lambda a: retrieve(index, embeddings, a)),
+                                 Search, search),
         "get_tasks": Tool("List task IDs, titles, statuses and deadlines.", Page, listing(models.Task, TaskSummary)),
         "get_projects": Tool("List project IDs, titles and statuses.", Page, listing(models.Project, ProjectSummary)),
     }

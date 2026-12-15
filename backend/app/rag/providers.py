@@ -1,12 +1,28 @@
 from dataclasses import dataclass
 from collections.abc import Generator as EventGenerator
+from inspect import Parameter, signature
 from typing import Literal, Protocol
 
 InputType = Literal["query", "document"]
 
 
 class ProviderError(Exception):
-    pass
+    def __init__(self, message: str, *, code: str = "provider_error", retryable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+def supported_options(callback, **options):
+    """Pass optional runtime controls to adapters that can receive them."""
+    try:
+        params = signature(callback).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
+        return options
+    return {key: value for key, value in options.items() if key in params and
+            params[key].kind in {Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY}}
 
 
 class Embeddings(Protocol):
