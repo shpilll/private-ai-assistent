@@ -61,6 +61,14 @@ function Assert-LifeOSSourceTarget {
     }
 }
 
+function Assert-LifeOSCandidateHead([string[]]$compose, [string]$database, [string]$hostname) {
+    $heads = Invoke-ComposeStep @compose run --rm --no-deps --pull never `
+        -e "POSTGRES_DB=$database" -e "POSTGRES_HOST=$hostname" api alembic heads | Out-String
+    if ($heads.Trim() -cne '0012_plan_proposals (head)') {
+        throw 'Expected a single 0012_plan_proposals (head) in the selected candidate API image.'
+    }
+}
+
 function Test-LifeOSOwner([string[]]$compose, [pscredential]$credential, [string]$path) {
     $address = Invoke-ComposeStep @compose port api 8000
     $uri = "http://$address$path"
@@ -139,6 +147,8 @@ $baselineCounts | Set-Content "$archive.counts"
 
 Set `$lab` to a new Compose project name and `$labEnv` to its private env file. Use a disposable owner token, lab-only database credentials, an empty provider key, and a separate loopback port. `API_PORT=0` lets Docker select a free port. Use the candidate Compose file with a new pgvector volume. Shell environment variables override env-file values, so verify effective settings before starting.
 
+After building the API image, verify that its only Alembic head is `0012_plan_proposals`. Use that local image for the migration and app startup.
+
 ```powershell
 if ($lab -eq $project) { throw 'The rehearsal needs a separate Compose project.' }
 $labCompose = @('-p', $lab, '--env-file', $labEnv, '-f', (Join-Path $candidateDir 'compose.yaml'))
@@ -171,6 +181,7 @@ Invoke-ComposeStep @labCompose build api
 if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0009_proposal_snapshot') {
     throw 'Expected a restored 0009 database before migration.'
 }
+Assert-LifeOSCandidateHead $labCompose $labDb 'db'
 Invoke-ComposeStep @labCompose run --rm --no-deps --pull never -e "POSTGRES_DB=$labDb" -e 'POSTGRES_HOST=db' `
     api alembic upgrade 0012_plan_proposals
 if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0012_plan_proposals') {
@@ -186,7 +197,7 @@ Check the representative records against the private baseline, including saved v
 
 ## 4. Upgrade the verified source
 
-Proceed after the isolated rehearsal passes. Reconfirm the writers are paused. Check the saved archive hash, the source container and both app services' effective database settings. The one-off Alembic command pins the captured host and database and applies the target revision before the candidate starts serving requests. Check the revision directly in the recorded source database before and after the migration.
+Proceed after the isolated rehearsal passes. Reconfirm the writers are paused. Check the saved archive hash, the source container and both app services' effective database settings. Verify the only Alembic head in the API image built for cutover. The one-off Alembic command pins the captured host and database and applies the target revision before the candidate starts serving requests. Check the revision directly in the recorded source database before and after the migration.
 
 ```powershell
 Assert-LifeOSBackupHash $archive
@@ -198,6 +209,7 @@ if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0009_p
     throw 'Expected 0009 immediately before applying the upgrade.'
 }
 Assert-LifeOSSourceTarget
+Assert-LifeOSCandidateHead $candidate $sourceDb $sourceHost
 Invoke-ComposeStep @candidate run --rm --no-deps --pull never -e "POSTGRES_DB=$sourceDb" -e "POSTGRES_HOST=$sourceHost" `
     api alembic upgrade 0012_plan_proposals
 if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0012_plan_proposals') {
