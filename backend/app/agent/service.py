@@ -107,9 +107,10 @@ def _model_turn(caller, messages, definitions, budget, stream):
     options = supported_options(callback, timeout=budget.remaining_timeout(),
                                 max_response_bytes=budget.remaining_context_bytes)
     if not stream:
-        return callback(messages, definitions, **options)
+        return callback(messages, definitions, **options), "", 0
 
     response = callback(messages, definitions, **options)
+    deltas = []
     streamed_bytes = 0
     try:
         while True:
@@ -117,7 +118,7 @@ def _model_turn(caller, messages, definitions, budget, stream):
             try:
                 event = next(response)
             except StopIteration as stop:
-                return stop.value
+                return stop.value, "".join(deltas), streamed_bytes
             budget.remaining_timeout()
             if (not isinstance(event, tuple) or len(event) != 2 or event[0] != "delta"
                     or not isinstance(event[1], str)):
@@ -131,11 +132,22 @@ def _model_turn(caller, messages, definitions, budget, stream):
             if streamed_bytes > budget.remaining_context_bytes:
                 raise context_limit()
             if event[1]:
+                deltas.append(event[1])
                 yield event
     finally:
         close = getattr(response, "close", None)
         if close is not None:
             close()
+
+
+def _charge_stream(budget, content, streamed, streamed_bytes):
+    if not streamed:
+        return
+    # Legacy adapters can emit the words alone while retaining spaces in the reply.
+    if content.startswith(streamed) or streamed == "".join(content.split()):
+        return
+    overlap = len(content.encode()) if streamed.startswith(content) else 0
+    budget.add_context(streamed_bytes - overlap)
 
 
 def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, clock=monotonic, system=SYSTEM):
@@ -167,7 +179,9 @@ def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, c
                     try:
                         event = next(turn)
                     except StopIteration as stop:
-                        reply = _assistant_message(stop.value, budget)
+                        frame, streamed, streamed_bytes = stop.value
+                        reply = _assistant_message(frame, budget)
+                        _charge_stream(budget, reply.get("content") or "", streamed, streamed_bytes)
                         break
                     emitted = True
                     yield event
@@ -180,11 +194,11 @@ def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, c
                 turn.close()
 
             calls = reply.get("tool_calls")
+            _append(messages, reply, budget)
             if not calls:
                 outcome = "success"
                 yield "result", {"answer": reply["content"], "tools": events, "confirmations": []}
                 return
-            _append(messages, reply, budget)
             for call in calls:
                 budget.remaining_timeout()
                 budget.tool_calls += 1

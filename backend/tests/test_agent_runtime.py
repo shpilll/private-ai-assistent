@@ -175,6 +175,26 @@ class RuntimeTests(unittest.TestCase):
             next(agent_events("ask", model, {}, [], stream=True, limits=limits(context_bytes=1_500)))
         self.assertEqual(failure.exception.code, "context_limit")
 
+    def test_streamed_bytes_not_in_final_frames_are_charged_across_rounds(self):
+        model = Script({"tool_calls": [call("missing")], "events": [("delta", "я" * 1500)]},
+                       {"content": "small", "events": [("delta", "ы" * 1500)]})
+        events = agent_events("ask", model, {}, [], stream=True, limits=limits(context_bytes=4096))
+        self.assertEqual(next(events), ("delta", "я" * 1500))
+        with self.assertRaises(ProviderError) as failure:
+            next(events)
+        self.assertEqual(failure.exception.code, "context_limit")
+        self.assertEqual(len(model.requests), 2)
+
+    def test_stream_and_final_text_share_the_same_byte_charge(self):
+        for content, deltas in (("ёж" * 800, ["ёж" * 800]),
+                                ("wide gap " * 350, ["wide", "gap"] * 350),
+                                ('x"' * 1000, ['x"' * 1000])):
+            with self.subTest(deltas=len(deltas)):
+                model = Script({"content": content, "events": [("delta", delta) for delta in deltas]})
+                events = list(agent_events("ask", model, {}, [], stream=True, limits=limits(context_bytes=4096),
+                                           system="short"))
+                self.assertEqual(events[-1], ("result", {"answer": content, "tools": [], "confirmations": []}))
+
     def test_message_limit_fails_before_request(self):
         model = Script({"content": "ok"})
         with self.assertRaises(ProviderError) as failure:

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import socket
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -88,9 +90,9 @@ class OpenRouterTests(unittest.TestCase):
         self.assertNotIn("sensitive", str(failure.exception))
 
     def test_deadline_cancels_stalled_response_and_closes_it(self):
-        class StalledStream(httpx.SyncByteStream, httpx.AsyncByteStream):
-            closed = False
+        closed = Event()
 
+        class StalledStream(httpx.SyncByteStream, httpx.AsyncByteStream):
             def __iter__(self):
                 sleep(0.5)
                 yield b"data: [DONE]\n\n"
@@ -100,10 +102,10 @@ class OpenRouterTests(unittest.TestCase):
                 yield b"data: [DONE]\n\n"
 
             def close(self):
-                self.closed = True
+                closed.set()
 
             async def aclose(self):
-                self.closed = True
+                closed.set()
 
         stream = StalledStream()
         self.transport(lambda request: httpx.Response(200, stream=stream,
@@ -112,8 +114,56 @@ class OpenRouterTests(unittest.TestCase):
         with self.assertRaises(ProviderError) as failure:
             next(self.ai.stream_tool_turn([], [], timeout=0.075))
         self.assertEqual(failure.exception.code, "timeout")
-        self.assertTrue(stream.closed)
         self.assertLess(monotonic() - started, 0.35)
+        self.assertTrue(closed.wait(1))
+
+    def test_deadline_includes_slow_response_cleanup(self):
+        closed = Event()
+
+        class SlowClose(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+            async def aclose(self):
+                try:
+                    await asyncio.sleep(0.5)
+                finally:
+                    closed.set()
+
+        self.transport(lambda request: httpx.Response(200, stream=SlowClose()))
+        started = monotonic()
+        events = self.ai.stream_tool_turn([], [], timeout=0.075)
+        self.assertEqual(next(events), ("delta", "ok"))
+        with self.assertRaises(ProviderError) as failure:
+            next(events)
+        self.assertEqual(failure.exception.code, "timeout")
+        self.assertLess(monotonic() - started, 0.35)
+        self.assertTrue(closed.wait(1))
+
+    def test_timed_out_host_lookups_use_bounded_capacity_and_recover(self):
+        release = Event()
+        self.addCleanup(release.set)
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test"}, clear=True):
+            ai = OpenRouterProvider()
+        self.addCleanup(ai.close)
+
+        def resolver(*args, **kwargs):
+            release.wait(3)
+            raise socket.gaierror(socket.EAI_NONAME, "synthetic offline failure")
+
+        with patch("socket.getaddrinfo", side_effect=resolver) as getaddrinfo:
+            for _ in range(6):
+                started = monotonic()
+                with self.assertRaises(ProviderError) as failure:
+                    ai.tool_turn([], [], timeout=0.12)
+                self.assertEqual(failure.exception.code, "timeout")
+                self.assertLess(monotonic() - started, 0.35)
+            self.assertLessEqual(getaddrinfo.call_count, 4)
+            self.assertGreater(getaddrinfo.call_count, 0)
+            release.set()
+            with self.assertRaises(ProviderError) as failure:
+                ai.tool_turn([], [], timeout=1)
+            self.assertEqual(failure.exception.code, "transport")
 
     def test_transport_error_after_stream_headers_is_classified(self):
         class BrokenStream(httpx.AsyncByteStream):
@@ -141,11 +191,61 @@ class OpenRouterTests(unittest.TestCase):
             no_key.tool_turn([], [])
         self.assertEqual(failure.exception.code, "no_key")
 
+    def test_structured_bad_request_identifies_unavailable_model_without_leaking_details(self):
+        for code in ("model_not_found", "unsupported_tools"):
+            self.transport(lambda request: httpx.Response(400, json={
+                "error": {"code": code, "message": "private provider details"}
+            }))
+            for streaming in (False, True):
+                with self.subTest(code=code, streaming=streaming):
+                    with self.assertRaises(ProviderError) as failure:
+                        if streaming:
+                            next(self.ai.stream_tool_turn([], []))
+                        else:
+                            self.ai.tool_turn([], [])
+                    self.assertEqual(failure.exception.code, "model_unavailable")
+                    self.assertFalse(failure.exception.retryable)
+                    self.assertNotIn("private", str(failure.exception))
+
+    def test_oversized_bad_request_body_stops_without_reading_tail(self):
+        reached_tail = []
+
+        class LongError(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"x" * (32 * 1024)
+                reached_tail.append(True)
+
+        self.transport(lambda request: httpx.Response(400, stream=LongError()))
+        with self.assertRaises(ProviderError) as failure:
+            self.ai.tool_turn([], [])
+        self.assertEqual(failure.exception.code, "provider_error")
+        self.assertEqual(reached_tail, [])
+
+    def test_non_streaming_and_streaming_replies_share_semantic_byte_limit(self):
+        text = "я" * 512
+        for streaming in (False, True):
+            if streaming:
+                frame = {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+                self.transport(lambda request: httpx.Response(200, text=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n"))
+            else:
+                self.transport(lambda request: httpx.Response(200, json={"choices": [
+                    {"finish_reason": "stop", "message": {"role": "assistant", "content": text}}
+                ]}))
+            with self.subTest(streaming=streaming):
+                with self.assertRaises(ProviderError) as failure:
+                    if streaming:
+                        next(self.ai.stream_tool_turn([], [], max_response_bytes=64))
+                    else:
+                        self.ai.tool_turn([], [], max_response_bytes=64)
+                self.assertEqual(failure.exception.code, "context_limit")
+
     def test_overlong_provider_response_stops_before_reading_tail(self):
+        reached_tail = []
+
         class LongStream(httpx.AsyncByteStream):
             async def __aiter__(self):
                 yield b"x" * (600 * 1024)
-                raise AssertionError("overlong response consumed more bytes")
+                reached_tail.append(True)
 
         self.transport(lambda request: httpx.Response(200, stream=LongStream(),
                        headers={"Content-Type": "text/event-stream"}))
@@ -156,6 +256,7 @@ class OpenRouterTests(unittest.TestCase):
                 else:
                     self.ai.tool_turn([], [])
             self.assertEqual(failure.exception.code, "context_limit")
+        self.assertEqual(reached_tail, [])
 
     def test_invalid_provider_json_is_classified(self):
         self.transport(lambda request: httpx.Response(200, text="{", headers={"Content-Type": "application/json"}))

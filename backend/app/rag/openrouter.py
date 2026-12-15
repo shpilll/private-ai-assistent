@@ -1,12 +1,14 @@
 import asyncio
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, contextmanager
 import json
 import math
 import os
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Event, Lock
 from time import monotonic
 
 import httpx
-from anyio.from_thread import start_blocking_portal
 from openai import APIConnectionError, APIError, APITimeoutError, OpenAI
 
 from app.rag.providers import InputType, ProviderError
@@ -16,6 +18,8 @@ DIMENSIONS = 1536
 BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_TIMEOUT = 45
 DEFAULT_RESPONSE_BYTES = 65_536
+MAX_ERROR_BYTES = 8192
+TRANSPORT_SLOTS = 4
 
 
 def _failure(code, retryable=False):
@@ -37,7 +41,8 @@ def _status_failure(status, code=None):
         return _failure("rate_limit", retryable=True)
     if status == 408:
         return _failure("timeout", retryable=True)
-    if status in (402, 404) or code in ("model_not_found", "model_unavailable", "unsupported_model"):
+    if status in (402, 404) or code in ("model_not_found", "model_unavailable", "unsupported_model",
+                                       "unsupported_tools", "tools_not_supported", "tool_calling_unsupported"):
         return _failure("model_unavailable")
     if isinstance(status, int) and status >= 500:
         return _failure("model_unavailable", retryable=True)
@@ -190,6 +195,9 @@ def _tool_message(choice):
     if reason not in ("stop", "tool_calls") or not isinstance(message, dict) or message.get("role") != "assistant":
         raise _failure("invalid_frame")
     calls = message.get("tool_calls")
+    content = message.get("content")
+    if content is not None and not isinstance(content, str):
+        raise _failure("invalid_frame")
     if calls is not None and not isinstance(calls, list):
         raise _failure("invalid_frame")
     if bool(calls) != (reason == "tool_calls"):
@@ -201,7 +209,23 @@ def _tool_message(choice):
         if (not call["id"] or not isinstance(function, dict) or not isinstance(function.get("name"), str)
                 or not function["name"] or not isinstance(function.get("arguments"), str)):
             raise _failure("invalid_frame")
-    return message
+    result = {"role": "assistant"}
+    if content is not None:
+        result["content"] = content
+    if calls:
+        result["tool_calls"] = [{"id": call["id"], "type": "function", "function": {
+            "name": call["function"]["name"], "arguments": call["function"]["arguments"]}} for call in calls]
+    return result
+
+
+def _reply_bytes(reply):
+    try:
+        size = len(reply.get("content", "").encode())
+        for call in reply.get("tool_calls", ()):
+            size += 1 + len(call["id"].encode()) + sum(len(value.encode()) for value in call["function"].values())
+        return size
+    except UnicodeError:
+        raise _failure("invalid_frame") from None
 
 
 def _remaining(deadline):
@@ -211,9 +235,134 @@ def _remaining(deadline):
     return duration
 
 
-async def _next_chunk(response, deadline):
-    async with asyncio.timeout(_remaining(deadline)):
-        return await anext(response)
+async def _raw_chunks(response):
+    if response.is_stream_consumed:
+        yield response.content
+    else:
+        async for chunk in response.aiter_raw():
+            yield chunk
+
+
+async def _error_code(response):
+    if response.status_code not in (400, 422) or response.headers.get("content-encoding", "identity").lower() != "identity":
+        return None
+    body = bytearray()
+    async for chunk in _raw_chunks(response):
+        if len(body) + len(chunk) > MAX_ERROR_BYTES:
+            return None
+        body.extend(chunk)
+    try:
+        frame = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    error = frame.get("error") if isinstance(frame, dict) else None
+    return error.get("code") if isinstance(error, dict) else None
+
+
+class _ResponseReader:
+    """One raw chunk at a time crosses from the worker into the synchronous caller."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.finished = Event()
+        self._stop = Event()
+        self._pending = Queue(maxsize=2)  # one chunk and, during cancellation, a terminal outcome
+        self._state = None
+
+    def run(self, raw):
+        asyncio.run(self._produce(raw))
+
+    async def _produce(self, raw):
+        more = asyncio.Event()
+        self._state = asyncio.get_running_loop(), asyncio.current_task(), more
+        outcome = None
+        try:
+            if not self._stop.is_set():
+                async with asyncio.timeout(_remaining(self.deadline)), aclosing(raw):
+                    async for chunk in raw:
+                        self._pending.put_nowait(chunk)
+                        await more.wait()
+                        more.clear()
+        except asyncio.CancelledError:
+            pass
+        except ProviderError as exc:
+            outcome = exc
+        except (APIError, httpx.RequestError, TimeoutError) as exc:
+            outcome = _request_failure(exc)
+        except Exception:
+            outcome = _failure("provider_error")
+        finally:
+            self._pending.put_nowait(outcome)
+            self.finished.set()
+
+    def _notify(self, callback):
+        state = self._state
+        if state is not None and not self.finished.is_set():
+            loop, task, more = state
+            try:
+                loop.call_soon_threadsafe(callback, task, more)
+            except RuntimeError:
+                # The worker can finish and close its loop after the check above.
+                pass
+
+    def cancel(self):
+        self._stop.set()
+        self._notify(lambda task, more: task.cancel())
+
+    def chunks(self, max_bytes):
+        size = 0
+        while True:
+            try:
+                item = self._pending.get(timeout=_remaining(self.deadline))
+            except Empty:
+                raise _failure("timeout") from None
+            _remaining(self.deadline)
+            if item is None:
+                return
+            if isinstance(item, ProviderError):
+                raise item from None
+            size += len(item)
+            if size > max_bytes:
+                raise _failure("context_limit")
+            yield item
+            self._notify(lambda task, more: more.set())
+
+
+class _TransportWorkers:
+    """Bound the requests that can outlive a caller deadline during teardown or DNS."""
+
+    def __init__(self):
+        self._pool = ThreadPoolExecutor(max_workers=TRANSPORT_SLOTS, thread_name_prefix="lifeos-openrouter")
+        self._slots = BoundedSemaphore(TRANSPORT_SLOTS)
+        self._lock = Lock()
+        self._active = set()
+        self._closed = False
+
+    def start(self, raw, deadline):
+        if not self._slots.acquire(timeout=_remaining(deadline)):
+            raise _failure("timeout")
+        reader = _ResponseReader(deadline)
+        with self._lock:
+            if self._closed:
+                self._slots.release()
+                raise _failure("transport")
+            self._active.add(reader)
+            done = self._pool.submit(reader.run, raw)
+        done.add_done_callback(lambda future: self._retire(reader))
+        return reader
+
+    def _retire(self, reader):
+        with self._lock:
+            self._active.remove(reader)
+        self._slots.release()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            active = list(self._active)
+        for reader in active:
+            reader.cancel()
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 class OpenRouterProvider:
@@ -224,6 +373,7 @@ class OpenRouterProvider:
         self.chat_model = os.getenv("OPENROUTER_CHAT_MODEL", "openrouter/free")
         self._key = os.getenv("OPENROUTER_API_KEY")
         self._agent_transport = agent_transport
+        self._workers = _TransportWorkers()
         self.client = OpenAI(api_key=self._key, base_url=BASE_URL, http_client=http_client,
                              timeout=DEFAULT_TIMEOUT, max_retries=2) if self._key else None
 
@@ -232,6 +382,7 @@ class OpenRouterProvider:
         return self.client is not None
 
     def close(self):
+        self._workers.close()
         if self.client is not None:
             self.client.close()
 
@@ -246,44 +397,27 @@ class OpenRouterProvider:
                                      headers={"Authorization": f"Bearer {self._key}",
                                               "Accept-Encoding": "identity"}) as response:
                 if not response.is_success:
-                    raise _status_failure(response.status_code)
+                    raise _status_failure(response.status_code, await _error_code(response))
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise _failure("invalid_frame")
-                if response.is_stream_consumed:
-                    yield response.content
-                else:
-                    async for chunk in response.aiter_raw():
-                        yield chunk
+                async for chunk in _raw_chunks(response):
+                    yield chunk
 
     @contextmanager
     def _request(self, path, payload, timeout, max_bytes):
-        # A cancellable transport keeps the synchronous ToolCaller interface and
-        # closes the connection without reading any non-success response bodies.
         self._client()
         deadline = monotonic() + timeout
         raw = self._raw_response(path, payload, deadline)
-
-        def chunks(portal):
-            size = 0
-            while True:
-                try:
-                    chunk = portal.call(_next_chunk, raw, deadline)
-                except StopAsyncIteration:
-                    return
-                size += len(chunk)
-                if size > max_bytes:
-                    raise _failure("context_limit")
-                yield chunk
-
+        reader = self._workers.start(raw, deadline)
+        completed = False
         try:
-            with start_blocking_portal() as portal:
-                try:
-                    yield chunks(portal)
-                    _remaining(deadline)
-                finally:
-                    portal.call(raw.aclose)
-        except (APIError, httpx.RequestError, TimeoutError) as exc:
-            raise _request_failure(exc) from None
+            yield reader.chunks(max_bytes)
+            completed = True
+        finally:
+            reader.cancel()
+            if completed:
+                reader.finished.wait(timeout=max(0, deadline - monotonic()))
+                _remaining(deadline)
 
     def embed(self, inputs, *, input_type: InputType, timeout=None):
         if timeout is None:
@@ -334,7 +468,10 @@ class OpenRouterProvider:
     def tool_turn(self, messages, tools, *, timeout=DEFAULT_TIMEOUT, max_response_bytes=DEFAULT_RESPONSE_BYTES):
         with self._request("chat/completions", self._payload(messages, tools), timeout,
                            max(16_384, max_response_bytes * 8)) as chunks:
-            return _tool_message(_choices(_object(b"".join(chunks))))
+            reply = _tool_message(_choices(_object(b"".join(chunks))))
+            if _reply_bytes(reply) > max_response_bytes:
+                raise _failure("context_limit")
+            return reply
 
     def stream_tool_turn(self, messages, tools, *, timeout=DEFAULT_TIMEOUT, max_response_bytes=DEFAULT_RESPONSE_BYTES):
         payload = {**self._payload(messages, tools), "stream": True}
