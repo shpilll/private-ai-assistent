@@ -1,5 +1,5 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, contextmanager
 import json
 import math
@@ -97,9 +97,10 @@ def _lines(chunks):
         yield bytes(pending).removesuffix(b"\r")
 
 
-def _frames(chunks):
+def _frames(chunks, deadline):
     data = []
     for line in _lines(chunks):
+        _remaining(deadline)
         if line.startswith(b"data:"):
             data.append(line[5:].removeprefix(b" "))
         elif not line and data:
@@ -264,7 +265,7 @@ class _ResponseReader:
 
     def __init__(self, deadline):
         self.deadline = deadline
-        self.finished = Event()
+        self._finished = Future()
         self._stop = Event()
         self._pending = Queue(maxsize=2)  # one chunk and, during cancellation, a terminal outcome
         self._state = None
@@ -292,12 +293,12 @@ class _ResponseReader:
         except Exception:
             outcome = _failure("provider_error")
         finally:
+            self._finished.set_result((monotonic(), outcome))
             self._pending.put_nowait(outcome)
-            self.finished.set()
 
     def _notify(self, callback):
         state = self._state
-        if state is not None and not self.finished.is_set():
+        if state is not None and not self._finished.done():
             loop, task, more = state
             try:
                 loop.call_soon_threadsafe(callback, task, more)
@@ -308,6 +309,15 @@ class _ResponseReader:
     def cancel(self):
         self._stop.set()
         self._notify(lambda task, more: task.cancel())
+
+    def finish(self):
+        try:
+            finished_at, outcome = self._finished.result(timeout=max(0, self.deadline - monotonic()))
+        except TimeoutError:
+            raise _failure("timeout") from None
+        if outcome is not None and finished_at < self.deadline:
+            raise outcome from None
+        _remaining(self.deadline)
 
     def chunks(self, max_bytes):
         size = 0
@@ -392,16 +402,30 @@ class OpenRouterProvider:
         return self.client
 
     async def _raw_response(self, path, payload, deadline):
-        async with httpx.AsyncClient(transport=self._agent_transport) as client:
-            async with client.stream("POST", f"{BASE_URL}/{path}", json=payload, timeout=_remaining(deadline),
-                                     headers={"Authorization": f"Bearer {self._key}",
-                                              "Accept-Encoding": "identity"}) as response:
-                if not response.is_success:
-                    raise _status_failure(response.status_code, await _error_code(response))
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise _failure("invalid_frame")
-                async for chunk in _raw_chunks(response):
-                    yield chunk
+        initial_error = None
+        try:
+            async with (
+                httpx.AsyncClient(transport=self._agent_transport) as client,
+                client.stream("POST", f"{BASE_URL}/{path}", json=payload, timeout=_remaining(deadline),
+                              headers={"Authorization": f"Bearer {self._key}",
+                                       "Accept-Encoding": "identity"}) as response,
+            ):
+                try:
+                    if not response.is_success:
+                        raise _status_failure(response.status_code, await _error_code(response))
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise _failure("invalid_frame")
+                    async for chunk in _raw_chunks(response):
+                        yield chunk
+                except Exception as exc:
+                    initial_error = exc
+                    raise
+        except Exception as exc:
+            # A failed close can mask the response error. Cancellation and generator
+            # exit bypass the inner handler, so their cleanup errors still surface.
+            if initial_error is not None and exc is not initial_error:
+                raise initial_error from None
+            raise
 
     @contextmanager
     def _request(self, path, payload, timeout, max_bytes):
@@ -411,13 +435,12 @@ class OpenRouterProvider:
         reader = self._workers.start(raw, deadline)
         completed = False
         try:
-            yield reader.chunks(max_bytes)
+            yield reader.chunks(max_bytes), deadline
             completed = True
         finally:
             reader.cancel()
             if completed:
-                reader.finished.wait(timeout=max(0, deadline - monotonic()))
-                _remaining(deadline)
+                reader.finish()
 
     def embed(self, inputs, *, input_type: InputType, timeout=None):
         if timeout is None:
@@ -431,7 +454,7 @@ class OpenRouterProvider:
             return self._vectors([(item.index, item.embedding) for item in data], len(inputs))
 
         payload = {"model": self.model, "input": inputs, "encoding_format": "float", "input_type": input_type}
-        with self._request("embeddings", payload, timeout, 65_536 * max(1, len(inputs))) as chunks:
+        with self._request("embeddings", payload, timeout, 65_536 * max(1, len(inputs))) as (chunks, _):
             data = _object(b"".join(chunks)).get("data")
             if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
                 raise _failure("invalid_frame")
@@ -467,7 +490,7 @@ class OpenRouterProvider:
 
     def tool_turn(self, messages, tools, *, timeout=DEFAULT_TIMEOUT, max_response_bytes=DEFAULT_RESPONSE_BYTES):
         with self._request("chat/completions", self._payload(messages, tools), timeout,
-                           max(16_384, max_response_bytes * 8)) as chunks:
+                           max(16_384, max_response_bytes * 8)) as (chunks, _):
             reply = _tool_message(_choices(_object(b"".join(chunks))))
             if _reply_bytes(reply) > max_response_bytes:
                 raise _failure("context_limit")
@@ -476,11 +499,14 @@ class OpenRouterProvider:
     def stream_tool_turn(self, messages, tools, *, timeout=DEFAULT_TIMEOUT, max_response_bytes=DEFAULT_RESPONSE_BYTES):
         payload = {**self._payload(messages, tools), "stream": True}
         stream = _ToolStream(max_response_bytes)
-        with self._request("chat/completions", payload, timeout, max(16_384, max_response_bytes * 8)) as chunks:
-            for frame in _frames(chunks):
+        with self._request("chat/completions", payload, timeout,
+                           max(16_384, max_response_bytes * 8)) as (chunks, deadline):
+            for frame in _frames(chunks, deadline):
                 content = stream.add(frame)
                 if content:
+                    _remaining(deadline)
                     yield "delta", content
+            _remaining(deadline)
             return stream.reply()
 
     def answer(self, question, passages):

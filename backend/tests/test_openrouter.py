@@ -140,6 +140,69 @@ class OpenRouterTests(unittest.TestCase):
         self.assertLess(monotonic() - started, 0.35)
         self.assertTrue(closed.wait(1))
 
+    def test_deadline_blocks_late_delta_buffered_in_the_same_chunk(self):
+        body = (b'data: {"choices":[{"delta":{"content":"first"},"finish_reason":null}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"second"},"finish_reason":"stop"}]}\n\n'
+                b'data: [DONE]\n\n')
+        self.transport(lambda request: httpx.Response(200, content=body))
+        now = 100.0
+        with patch("app.rag.openrouter.monotonic", new=lambda: now):
+            events = self.ai.stream_tool_turn([], [], timeout=0.1)
+            self.addCleanup(events.close)
+            self.assertEqual(next(events), ("delta", "first"))
+            now += 0.2
+            with self.assertRaises(ProviderError) as failure:
+                next(events)
+        self.assertEqual(failure.exception.code, "timeout")
+
+    def test_stream_done_requires_successful_response_cleanup(self):
+        class BrokenClose(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+            async def aclose(self):
+                raise httpx.ReadError("private cleanup details")
+
+        self.transport(lambda request: httpx.Response(200, stream=BrokenClose()))
+        events = self.ai.stream_tool_turn([], [], timeout=1)
+        self.assertEqual(next(events), ("delta", "ok"))
+        with self.assertRaises(ProviderError) as failure:
+            next(events)
+        self.assertEqual(failure.exception.code, "transport")
+        self.assertNotIn("private", str(failure.exception))
+
+    def test_response_cleanup_cannot_replace_the_original_parse_failure(self):
+        closed = Event()
+
+        class BrokenFrame(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"data: {\n\n"
+
+            async def aclose(self):
+                closed.set()
+                raise httpx.ReadError("private cleanup details")
+
+        self.transport(lambda request: httpx.Response(200, stream=BrokenFrame()))
+        with self.assertRaises(ProviderError) as failure:
+            next(self.ai.stream_tool_turn([], [], timeout=1))
+        self.assertEqual(failure.exception.code, "invalid_frame")
+        self.assertTrue(closed.wait(1))
+
+    def test_response_cleanup_cannot_replace_the_original_read_failure(self):
+        class BrokenRead(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                raise httpx.ReadError("private read details")
+                yield
+
+            async def aclose(self):
+                raise httpx.ReadTimeout("private cleanup details")
+
+        self.transport(lambda request: httpx.Response(200, stream=BrokenRead()))
+        with self.assertRaises(ProviderError) as failure:
+            next(self.ai.stream_tool_turn([], [], timeout=1))
+        self.assertEqual(failure.exception.code, "transport")
+        self.assertNotIn("private", str(failure.exception))
+
     def test_timed_out_host_lookups_use_bounded_capacity_and_recover(self):
         release = Event()
         self.addCleanup(release.set)
