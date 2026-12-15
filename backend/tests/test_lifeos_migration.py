@@ -92,6 +92,36 @@ class MigrationTests(unittest.TestCase):
                 else:
                     self.assertEqual(raised.exception.orig.diag.constraint_name, constraint)
 
+    def test_owner_command_migration_preserves_existing_records_and_applies_real_commands(self):
+        command.upgrade(self.config, "0012_plan_proposals")
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO tasks(title) VALUES ('Existing task')")
+            conn.exec_driver_sql("""
+                INSERT INTO workflow_receipts(origin, request_id, digest, task_id)
+                VALUES ('agent', gen_random_uuid(), repeat('a', 64), 1)
+            """)
+            before = conn.exec_driver_sql("SELECT * FROM workflow_receipts").all()
+        self.assertFalse(inspect(self.engine).has_table("agent_command_receipts"))
+        command.upgrade(self.config, "head")
+        self.assertTrue(inspect(self.engine).has_table("agent_command_receipts"))
+        from app.agent.commands import CommandRequest, CommandService
+
+        request = CommandRequest.model_validate({
+            "request_id": str(uuid4()), "actions": [{"operation": "create_task", "data": {"title": "New task"}}],
+        })
+        with Session(self.engine) as session:
+            receipt = CommandService(session).execute(request, context=_issue_owner_context())
+        with self.assertRaisesRegex(RuntimeError, "restore a verified pre-upgrade backup"):
+            command.downgrade(self.config, "0012_plan_proposals")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                             "0013_agent_commands")
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), before)
+            self.assertEqual(conn.exec_driver_sql("SELECT title FROM tasks ORDER BY id").scalars().all(),
+                             ["Existing task", "New task"])
+            self.assertEqual(conn.exec_driver_sql("SELECT request_id FROM agent_command_receipts").scalar_one(),
+                             receipt.request_id)
+
     def test_existing_database_preserves_content_and_collisions(self):
         command.upgrade(self.config, "0005_chat")
         with self.engine.begin() as conn:
@@ -214,7 +244,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(raised.exception.orig.diag.constraint_name, "workflow_receipts_pkey")
 
     def test_fresh_phase3_schema_enforces_calendar_and_plan_invariants(self):
-        command.upgrade(self.config, "head")
+        command.upgrade(self.config, "0012_plan_proposals")
         indexes = {
             "scheduling_events": {"ix_scheduling_events_start_at": ["start_at"],
                                   "ix_scheduling_events_end_at": ["end_at"]},
@@ -350,7 +380,7 @@ class MigrationTests(unittest.TestCase):
         command.upgrade(self.config, "head")
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
-                             "0012_plan_proposals")
+                             "0013_agent_commands")
             self.assertIsNone(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one())
             self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
             self.assertTrue(conn.exec_driver_sql("""

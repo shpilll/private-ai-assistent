@@ -173,13 +173,15 @@ class CoreService(Records):
         assessment, _ = self._inspect(command, context)
         return assessment
 
-    def apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None):
+    def apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None,
+              require_if_match: bool = False):
         """Apply an owner command inside the caller's transaction."""
         if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
             raise HTTPException(403, "Owner execution context required")
-        return self._apply(command, context, if_match=if_match)
+        return self._apply(command, context, if_match=if_match, require_if_match=require_if_match)
 
-    def _apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None):
+    def _apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None,
+               require_if_match: bool = False):
         """Authorize, apply, and audit inside the caller's transaction.
 
         ProposalService owns scoped receipts and deduplication and validates the
@@ -190,6 +192,8 @@ class CoreService(Records):
             self._confirm(row, if_match)
         elif assessment.outcome is not Outcome.ALLOW:
             raise HTTPException(403, "Operation is outside the authorized policy")
+        elif require_if_match and row is not None:
+            self._confirm(row, if_match)
 
         try:
             if command.operation is Operation.CREATE:

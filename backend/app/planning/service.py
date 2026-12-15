@@ -89,11 +89,14 @@ class PlanService:
         return self._view(row)
 
     def replace_draft(self, local_date: date, revision: int, data: DraftReplacement, *, context: ExecutionContext,
-                      if_match: str | None, now: datetime | None = None) -> tuple[PlanView, str]:
+                      if_match: str | None, now: datetime | None = None,
+                      plan_id: int | None = None) -> tuple[PlanView, str]:
         """Flush one checked full replacement in the caller's transaction."""
         _owner(context)
         self._lock()
         row = self._revision(local_date, revision)
+        if plan_id is not None and row.id != plan_id:
+            raise RecordMissing()
         _confirm(self._view(row)[1], if_match)
         self._require_draft(row)
         base = self._base(local_date)
