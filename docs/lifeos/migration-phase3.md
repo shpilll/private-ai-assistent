@@ -10,7 +10,11 @@ A logical restore assigns new PostgreSQL transaction IDs to restored rows. Legac
 
 Use the running Phase 2 Compose project name in `$project`, the absolute Phase 2 and Phase 3 checkout paths in `$sourceDir` and `$candidateDir`, the private deployment env file in `$sourceEnv`, and an existing private backup directory in `$backupDir`. Keep the old checkout and deployment configuration with the backup. If the deployment uses Compose overrides, include equivalent files in both argument arrays. In a fresh shell confirm any environment overrides point to the intended deployment. The following commands assume the standard Compose database service and loopback API mapping.
 
+Run each block in order in the same shell and stop the runbook on any error. The setup makes PowerShell errors terminating for these commands.
+
 ```powershell
+$ErrorActionPreference = 'Stop'
+
 function Invoke-DockerStep {
     docker @args
     if ($LASTEXITCODE -ne 0) { throw 'Docker command failed. Inspect its output before continuing.' }
@@ -20,20 +24,41 @@ function Invoke-ComposeStep {
     Invoke-DockerStep compose @args
 }
 
-function Get-LifeOSCounts([string[]]$compose, [string]$database) {
-    $result = Invoke-ComposeStep @compose exec -T db sh -ec `
-        'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$1" -c "$2"' sh $database $counts
+function Invoke-LifeOSQuery([string]$container, [string]$database, [string]$query) {
+    $result = Invoke-DockerStep exec $container sh -ec `
+        'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d "$1" -c "$2"' sh $database $query
     ($result | Out-String).Trim()
 }
 
+function Assert-LifeOSBackupHash([string]$path) {
+    $expected = ([string](Get-Content -LiteralPath "$path.sha256" -Raw -ErrorAction Stop)).Trim()
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'Expected a single SHA-256 digest in the backup checksum file.' }
+    $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($actual -ne $expected) { throw 'Database backup hash changed.' }
+}
+
 function Restore-LifeOSBackup([string[]]$compose, [string]$database, [string]$container) {
-    if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256")) {
-        throw 'Database backup hash changed.'
-    }
+    Assert-LifeOSBackupHash $archive
     Invoke-DockerStep cp $archive "${container}:$containerDump"
     Invoke-ComposeStep @compose exec -T db sh -ec `
         'pg_restore --exit-on-error --single-transaction --no-owner -U "$POSTGRES_USER" -d "$1" "$2"' `
         sh $database $containerDump
+}
+
+function Assert-LifeOSDatabaseTarget($config, [string]$database, [string]$hostname) {
+    foreach ($service in @($config.services.api, $config.services.indexer)) {
+        if ($service.environment.POSTGRES_DB -cne $database -or $service.environment.POSTGRES_HOST -cne $hostname) {
+            throw 'Both API and indexer must resolve the verified database and host.'
+        }
+    }
+}
+
+function Assert-LifeOSSourceTarget {
+    $config = Invoke-ComposeStep @candidate config --format json | Out-String | ConvertFrom-Json
+    Assert-LifeOSDatabaseTarget $config $sourceDb $sourceHost
+    if ($config.services.api.environment.LIFEOS_OWNER_TOKEN -cne $owner.GetNetworkCredential().Password) {
+        throw 'The candidate must resolve the verified owner credential.'
+    }
 }
 
 function Test-LifeOSOwner([string[]]$compose, [pscredential]$credential, [string]$path) {
@@ -48,6 +73,7 @@ function Test-LifeOSOwner([string[]]$compose, [pscredential]$credential, [string
 
 $source = @('-p', $project, '--env-file', $sourceEnv, '-f', (Join-Path $sourceDir 'compose.yaml'))
 $candidate = @('-p', $project, '--env-file', $sourceEnv, '-f', (Join-Path $candidateDir 'compose.yaml'))
+$revisionQuery = 'SELECT version_num FROM alembic_version'
 $counts = @'
 SELECT (SELECT count(*) FROM categories), (SELECT count(*) FROM goals), (SELECT count(*) FROM projects),
        (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_status_history),
@@ -69,19 +95,17 @@ Test-LifeOSOwner $source $owner '/api/proposals'
 $sourceRevision = Invoke-ComposeStep @source exec -T api alembic current | Out-String
 if ($sourceRevision.Trim() -ne '0009_proposal_snapshot (head)') { throw 'Expected the running Phase 2 database.' }
 $sourceDb = Invoke-ComposeStep @source exec -T api printenv POSTGRES_DB
+$sourceHost = Invoke-ComposeStep @source exec -T api printenv POSTGRES_HOST
 $sourceDbContainer = Invoke-ComposeStep @source ps -q db
 $apiContainer = Invoke-ComposeStep @source ps -q api
 $indexerContainer = Invoke-ComposeStep @source ps -q indexer
-if (-not $sourceDb -or -not $sourceDbContainer -or -not $apiContainer -or -not $indexerContainer) {
-    throw 'Expected the running database, API and indexer.'
+if (-not $sourceDb -or $sourceHost -cne 'db' -or -not $sourceDbContainer -or -not $apiContainer -or -not $indexerContainer) {
+    throw 'Expected the running API to use the Compose database service alongside the indexer.'
 }
-$config = Invoke-ComposeStep @candidate config --format json | Out-String | ConvertFrom-Json
-if ($config.services.api.environment.POSTGRES_DB -ne $sourceDb -or
-    $config.services.api.environment.POSTGRES_HOST -ne 'db' -or
-    $config.services.api.environment.LIFEOS_OWNER_TOKEN -cne $owner.GetNetworkCredential().Password) {
-    throw 'The candidate must resolve the verified database and owner credential.'
+if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0009_proposal_snapshot') {
+    throw 'Expected 0009 in the recorded source database.'
 }
-Remove-Variable config
+Assert-LifeOSSourceTarget
 
 $stamp = [guid]::NewGuid().ToString('N')
 $archive = Join-Path $backupDir "lifeos-$stamp.dump"
@@ -102,7 +126,7 @@ Stop external writers and both app services. Keep writes paused through cutover.
 
 ```powershell
 Invoke-ComposeStep @source stop api indexer
-$baselineCounts = Get-LifeOSCounts $source $sourceDb
+$baselineCounts = Invoke-LifeOSQuery $sourceDbContainer $sourceDb $counts
 Invoke-ComposeStep @source exec -T db sh -ec `
     'umask 077; pg_dump -Fc -U "$POSTGRES_USER" -d "$1" -f "$2"; pg_restore -l "$2" >/dev/null' `
     sh $sourceDb $containerDump
@@ -122,6 +146,8 @@ $labConfig = Invoke-ComposeStep @labCompose config --format json | Out-String | 
 $labOwner = Get-Credential -UserName owner -Message 'Disposable lab owner password'
 $labDb = $labConfig.services.db.environment.POSTGRES_DB
 $labVolume = $labConfig.volumes.postgres_data.name
+if ([string]::IsNullOrWhiteSpace($labDb)) { throw 'Set the lab database name.' }
+Assert-LifeOSDatabaseTarget $labConfig $labDb 'db'
 if ([string]::IsNullOrWhiteSpace($labVolume) -or
     ($labVolume -in (Invoke-DockerStep volume ls --format '{{.Name}}')) -or
     (Invoke-ComposeStep @labCompose ps --all -q db)) {
@@ -140,14 +166,17 @@ Invoke-ComposeStep @labCompose up -d --wait db
 $labContainer = Invoke-ComposeStep @labCompose ps -q db
 if (-not $labContainer -or $labContainer -eq $sourceDbContainer) { throw 'Expected a separate lab DB container.' }
 Restore-LifeOSBackup $labCompose $labDb $labContainer
-if ((Get-LifeOSCounts $labCompose $labDb) -ne $baselineCounts) { throw 'Restored counts differ from the source.' }
+if ((Invoke-LifeOSQuery $labContainer $labDb $counts) -ne $baselineCounts) { throw 'Restored counts differ from the source.' }
 Invoke-ComposeStep @labCompose build api
-$restored = Invoke-ComposeStep @labCompose run --rm --no-deps --pull never api alembic current | Out-String
-if ($restored.Trim() -ne '0009_proposal_snapshot') { throw 'Expected a restored 0009 database before migration.' }
-Invoke-ComposeStep @labCompose run --rm --no-deps --pull never api alembic upgrade 0012_plan_proposals
-$rehearsed = Invoke-ComposeStep @labCompose run --rm --no-deps --pull never api alembic current | Out-String
-if ($rehearsed.Trim() -ne '0012_plan_proposals (head)') { throw 'Expected the Phase 3 head after rehearsal.' }
-if ((Get-LifeOSCounts $labCompose $labDb) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
+if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0009_proposal_snapshot') {
+    throw 'Expected a restored 0009 database before migration.'
+}
+Invoke-ComposeStep @labCompose run --rm --no-deps --pull never -e "POSTGRES_DB=$labDb" -e 'POSTGRES_HOST=db' `
+    api alembic upgrade 0012_plan_proposals
+if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0012_plan_proposals') {
+    throw 'Expected the Phase 3 head after rehearsal.'
+}
+if ((Invoke-LifeOSQuery $labContainer $labDb $counts) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
 Invoke-ComposeStep @labCompose up -d --wait --no-build --pull never api indexer
 Test-LifeOSOwner $labCompose $labOwner '/api/proposals'
 Test-LifeOSOwner $labCompose $labOwner '/api/schedule/settings'
@@ -157,21 +186,25 @@ Check the representative records against the private baseline, including saved v
 
 ## 4. Upgrade the verified source
 
-Proceed after the isolated rehearsal passes. Reconfirm the writers are paused, the project and DB container match the source, and the saved archive hash matches. The one-off Alembic command replaces the normal startup command. It applies the target revision before the candidate starts serving requests.
+Proceed after the isolated rehearsal passes. Reconfirm the writers are paused. Check the saved archive hash, the source container and both app services' effective database settings. The one-off Alembic command pins the captured host and database and applies the target revision before the candidate starts serving requests. Check the revision directly in the recorded source database before and after the migration.
 
 ```powershell
+Assert-LifeOSBackupHash $archive
 if ((Invoke-ComposeStep @candidate ps -q db) -ne $sourceDbContainer) { throw 'Verify the source DB container.' }
-if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256")) {
-    throw 'Database backup hash changed.'
-}
-if ((Get-LifeOSCounts $candidate $sourceDb) -ne $baselineCounts) { throw 'The source counts changed after backup.' }
+Assert-LifeOSSourceTarget
+if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $counts) -ne $baselineCounts) { throw 'The source counts changed after backup.' }
 Invoke-ComposeStep @candidate build api
-$before = Invoke-ComposeStep @candidate run --rm --no-deps --pull never api alembic current | Out-String
-if ($before.Trim() -ne '0009_proposal_snapshot') { throw 'Expected 0009 immediately before applying the upgrade.' }
-Invoke-ComposeStep @candidate run --rm --no-deps --pull never api alembic upgrade 0012_plan_proposals
-$upgraded = Invoke-ComposeStep @candidate run --rm --no-deps --pull never api alembic current | Out-String
-if ($upgraded.Trim() -ne '0012_plan_proposals (head)') { throw 'Expected the Phase 3 head.' }
-if ((Get-LifeOSCounts $candidate $sourceDb) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
+if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0009_proposal_snapshot') {
+    throw 'Expected 0009 immediately before applying the upgrade.'
+}
+Assert-LifeOSSourceTarget
+Invoke-ComposeStep @candidate run --rm --no-deps --pull never -e "POSTGRES_DB=$sourceDb" -e "POSTGRES_HOST=$sourceHost" `
+    api alembic upgrade 0012_plan_proposals
+if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0012_plan_proposals') {
+    throw 'Expected the Phase 3 head in the recorded source database.'
+}
+if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $counts) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
+Assert-LifeOSSourceTarget
 Invoke-ComposeStep @candidate up -d --wait --no-build --pull never --no-deps api indexer
 Test-LifeOSOwner $candidate $owner '/api/proposals'
 Test-LifeOSOwner $candidate $owner '/api/schedule/settings'
@@ -190,17 +223,18 @@ if ($stamp -notmatch '^[0-9a-f]{32}$') { throw 'Expected a backup identifier fro
 $archive = Join-Path $backupDir "lifeos-$stamp.dump"
 $imageArchive = Join-Path $backupDir "lifeos-$stamp-image.tar"
 $containerDump = "/tmp/lifeos-$stamp.dump"
-$baselineCounts = (Get-Content -Raw -ErrorAction Stop "$archive.counts").Trim()
+$baselineCounts = (Get-Content -LiteralPath "$archive.counts" -Raw -ErrorAction Stop).Trim()
+Assert-LifeOSBackupHash $archive
 Invoke-ComposeStep @candidate stop api indexer
 $dbContainer = Invoke-ComposeStep @source ps -q db
 if (-not $dbContainer) { throw 'Expected the source DB container.' }
-if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256")) {
-    throw 'Database backup hash changed.'
-}
 $recoveredDb = "recover_$stamp"
 Invoke-ComposeStep @source exec -T db sh -ec 'createdb -U "$POSTGRES_USER" "$1"' sh $recoveredDb
 Restore-LifeOSBackup $source $recoveredDb $dbContainer
-if ((Get-LifeOSCounts $source $recoveredDb) -ne $baselineCounts) { throw 'Recovery counts differ from backup.' }
+if ((Invoke-LifeOSQuery $dbContainer $recoveredDb $counts) -ne $baselineCounts) { throw 'Recovery counts differ from backup.' }
+if ((Invoke-LifeOSQuery $dbContainer $recoveredDb $revisionQuery) -ne '0009_proposal_snapshot') {
+    throw 'Expected the original revision in the recovered database.'
+}
 
 $saved = Get-Content -Raw -ErrorAction Stop "$archive.image.json" | ConvertFrom-Json
 Invoke-DockerStep image load --input $imageArchive
@@ -216,10 +250,9 @@ $override = Join-Path $backupDir "lifeos-$stamp-compose.json"
 } | ConvertTo-Json -Depth 6 | Set-Content $override
 $rollback = $source + @('-f', $override)
 $selected = Invoke-ComposeStep @rollback config --format json | Out-String | ConvertFrom-Json
-if ($selected.services.api.image -ne $saved.image -or $selected.services.indexer.image -ne $saved.image -or
-    $selected.services.api.environment.POSTGRES_DB -ne $recoveredDb -or
-    $selected.services.indexer.environment.POSTGRES_DB -ne $recoveredDb) {
-    throw 'Both app services must select the pinned image and recovered DB.'
+Assert-LifeOSDatabaseTarget $selected $recoveredDb 'db'
+if ($selected.services.api.image -ne $saved.image -or $selected.services.indexer.image -ne $saved.image) {
+    throw 'Both app services must select the pinned image.'
 }
 Remove-Variable selected
 $recovered = Invoke-ComposeStep @rollback run --rm --no-deps --pull never api alembic current | Out-String

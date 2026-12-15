@@ -72,7 +72,7 @@ curl --user owner -X POST -H "Origin: $base_url" \
 # To reject instead, use /reject in place of /approve after reviewing the proposal.
 ```
 
-The view includes `id`, `operation`, `target_id`, `area_id`, `payload`, `reason`, `origin`, `status`, `created_at`, `expires_at`, `decided_at`, and `result`. `result` contains `{"task_id": ...}` when approved, including for a deletion. Backend actor identity, grants and dependency versions stay internal.
+The view includes `id`, `operation`, `target_id`, `area_id`, `payload`, `reason`, `origin`, `status`, `created_at`, `expires_at`, `decided_at`, and `result`. For an approved task proposal, `result` contains `{"task_id": ...}`, including for a deletion. Backend actor identity, grants and dependency versions stay internal. The same routes also serve [Phase 3 plan proposals](phase3.md#plans-and-approvals).
 
 | Response | Meaning |
 | --- | --- |
