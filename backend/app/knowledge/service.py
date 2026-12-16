@@ -177,6 +177,20 @@ class CoreService(Records):
         assessment, _ = self._inspect(command, context)
         return assessment
 
+    def review_owner_command(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None):
+        """Validate an owner's exact proposal against the live target and links."""
+        if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
+            raise HTTPException(403, "Owner execution context required")
+        _, row = self._inspect(command, context)
+        if row is not None:
+            self._confirm(row, if_match)
+        if command.operation is Operation.CREATE:
+            self._references(command.values)
+            self._validate_area(command.values)
+        elif command.operation is Operation.UPDATE:
+            self._validated_changes(row, command.values)
+        return row
+
     def apply(self, command: CoreCommand, context: ExecutionContext, *, if_match: str | None = None,
               require_if_match: bool = False):
         """Apply an owner command inside the caller's transaction."""
@@ -318,12 +332,16 @@ class CoreService(Records):
         self.session.add(row)
         return row
 
-    def _update(self, row, values):
+    def _validated_changes(self, row, values):
         changed = {key: value for key, value in values.items() if getattr(row, key) != value}
         self._references(changed)
         if _LINKS.keys() & changed.keys():
             links = {name: changed.get(name, getattr(row, name, None)) for name in _LINKS}
             self._validate_area(links, row)
+        return changed
+
+    def _update(self, row, values):
+        changed = self._validated_changes(row, values)
         if isinstance(row, Task) and changed:
             now = datetime.now(timezone.utc)
             if "status" in changed:

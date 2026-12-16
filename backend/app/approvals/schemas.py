@@ -38,9 +38,14 @@ class PlanResult(BaseModel):
     plan_id: int
 
 
+class OwnerActionResult(BaseModel):
+    object_type: Literal["task", "goal", "memory"]
+    object_id: int
+
+
 class ProposalView(BaseModel):
     id: UUID
-    operation: Literal["task_create", "task_update", "task_delete", "plan_activate"]
+    operation: Literal["task_create", "task_update", "task_delete", "plan_activate", "owner_action"]
     target_id: int | None
     area_id: int | None
     payload: dict[str, JsonValue]
@@ -50,7 +55,7 @@ class ProposalView(BaseModel):
     created_at: datetime
     expires_at: datetime
     decided_at: datetime | None
-    result: TaskResult | PlanResult | None
+    result: TaskResult | PlanResult | OwnerActionResult | None
 
 
 @dataclass(frozen=True, slots=True)

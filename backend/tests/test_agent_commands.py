@@ -88,12 +88,13 @@ class CommandSchemaTests(unittest.TestCase):
             CommandRequest.model_validate({'actions': [CREATE]})
 
     def test_no_mutating_actions_in_model_registry(self):
-        from app.agent.actions import DIRECT_ACTIONS
+        from app.agent.actions import DIRECT_ACTIONS, OWNER_PROPOSAL_ACTIONS
         from app.agent.commands import CommandRequest
 
         discriminator = CommandRequest.model_json_schema()['properties']['actions']['items']['discriminator']
-        self.assertEqual(set(discriminator['mapping']), DIRECT_ACTIONS.keys())
-        self.assertTrue(DIRECT_ACTIONS.keys().isdisjoint(registry(None, None)))
+        actions = DIRECT_ACTIONS.keys() | OWNER_PROPOSAL_ACTIONS.keys() | {'propose_plan_revision'}
+        self.assertEqual(set(discriminator['mapping']), actions)
+        self.assertTrue(actions.isdisjoint(registry(None, None)))
 
     def test_request_data_is_frozen(self):
         action, patch, availability = command_request(

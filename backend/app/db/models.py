@@ -132,19 +132,32 @@ class OperationAudit(Base):
 class Proposal(Base):
     __tablename__ = "proposals"
     __table_args__ = (
-        CheckConstraint("(operation = 'plan_activate' AND origin = 'owner_http') OR "
-                        "(operation <> 'plan_activate' AND origin IN ('agent','scheduled'))", name="proposal_origin"),
-        CheckConstraint("operation IN ('task_create','task_update','task_delete','plan_activate')",
+        CheckConstraint("(operation IN ('plan_activate','owner_action') AND origin = 'owner_http') OR "
+                        "(operation IN ('task_create','task_update','task_delete') AND origin IN ('agent','scheduled'))",
+                        name="proposal_origin"),
+        CheckConstraint("operation IN ('task_create','task_update','task_delete','plan_activate','owner_action')",
                         name="proposal_operation"),
-        CheckConstraint("(operation = 'task_create') = (target_id IS NULL)", name="proposal_target"),
-        CheckConstraint("(operation = 'plan_activate') = (area_id IS NULL)", name="proposal_area"),
+        CheckConstraint("((operation = 'task_create') OR (operation = 'owner_action' "
+                        "AND payload->>'operation' = 'propose_task')) = (target_id IS NULL)", name="proposal_target"),
+        CheckConstraint("(operation IN ('plan_activate','owner_action')) = (area_id IS NULL)", name="proposal_area"),
         CheckConstraint("status IN ('pending','approved','rejected','expired','conflict')", name="proposal_status"),
         CheckConstraint("(status = 'pending') = (decided_at IS NULL)", name="proposal_decision_time"),
-        CheckConstraint("(status = 'approved' AND operation <> 'plan_activate') = (result_task_id IS NOT NULL) AND "
+        CheckConstraint("(status = 'approved' AND operation IN ('task_create','task_update','task_delete')) "
+                        "= (result_task_id IS NOT NULL) AND "
                         "(status = 'approved' AND operation = 'plan_activate') = (result_plan_id IS NOT NULL) AND "
-                        "(result_plan_id IS NULL OR result_plan_id = target_id)", name="proposal_result"),
+                        "(result_plan_id IS NULL OR result_plan_id = target_id) AND "
+                        "(status = 'approved' AND operation = 'owner_action') = (result_object_id IS NOT NULL) AND "
+                        "(result_object_id IS NULL) = (result_object_type IS NULL) AND "
+                        "(result_object_id IS NULL OR (result_object_id > 0 "
+                        "AND (target_id IS NULL OR result_object_id = target_id) "
+                        "AND result_object_type = CASE payload->>'operation' "
+                        "WHEN 'update_goal' THEN 'goal' WHEN 'propose_memory_deletion' THEN 'memory' ELSE 'task' END))",
+                        name="proposal_result"),
         CheckConstraint("expires_at > created_at", name="proposal_expiry"),
         CheckConstraint("jsonb_typeof(payload) = 'object'", name="proposal_payload_object"),
+        CheckConstraint("operation <> 'owner_action' OR COALESCE(payload->>'operation' IN "
+                        "('propose_task','propose_task_deletion','update_goal','propose_memory_deletion'), false)",
+                        name="proposal_owner_action"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -166,6 +179,8 @@ class Proposal(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_task_id: Mapped[int | None]
     result_plan_id: Mapped[int | None]
+    result_object_id: Mapped[int | None]
+    result_object_type: Mapped[str | None] = mapped_column(String(16))
 
 
 class WorkflowReceipt(Base):

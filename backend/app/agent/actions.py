@@ -6,11 +6,12 @@ from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, WrapSerializer
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, WrapSerializer, model_validator
 from sqlalchemy.orm import Session
 
+from app.approvals.schemas import Reason
 from app.db.models import Goal, Project, Task
-from app.knowledge.schemas import GoalInput, LinkId, ProjectInput, ProjectPatch, TaskInput, TaskPatch
+from app.knowledge.schemas import GoalInput, GoalPatch, LinkId, ProjectInput, ProjectPatch, TaskInput, TaskPatch
 from app.knowledge.service import CoreService, Operation
 from app.memory.schemas import MemoryChanges, MemoryData, NoteChanges, NoteData
 from app.memory.service import MemoryService
@@ -28,12 +29,14 @@ DIRECT_COMMAND_ORIGIN = Origin.OWNER_HTTP
 ObjectType = Literal['task', 'goal', 'project', 'event', 'availability', 'daily_plan', 'memory', 'note']
 ExactId = Annotated[LinkId, Field(strict=True)]
 ExactETag = Annotated[str, Field(min_length=66, max_length=66, pattern=r'^"[0-9a-f]{64}"$')]
+ReviewReason = Annotated[Reason, Field(min_length=1)]
 
 _PATCH_FIELDS = {
     'category_id': TypeAdapter(ExactId | None),
     'goal_id': TypeAdapter(ExactId | None),
     'project_id': TypeAdapter(ExactId | None),
     'due_date': TypeAdapter(LocalDate | None),
+    'target_date': TypeAdapter(LocalDate | None),
     'due_at': TypeAdapter(UtcTimestamp | None),
     'deferred_until': TypeAdapter(UtcTimestamp | None),
 }
@@ -185,12 +188,62 @@ class UpdateMemory(_TargetedAction):
     data: FrozenPatch[MemoryChanges]
 
 
+class ProposeTask(_Action):
+    operation: Literal['propose_task']
+    reason: ReviewReason
+    data: TaskData
+
+
+class ProposeTaskDeletion(_TargetedAction):
+    operation: Literal['propose_task_deletion']
+    reason: ReviewReason
+
+
+class UpdateGoal(_TargetedAction):
+    operation: Literal['update_goal']
+    reason: ReviewReason
+    data: FrozenPatch[Annotated[GoalPatch, Field(min_length=1)]]
+
+
+class ProposeMemoryDeletion(_TargetedAction):
+    operation: Literal['propose_memory_deletion']
+    reason: ReviewReason
+
+
+class ProposePlanRevision(_TargetedAction):
+    operation: Literal['propose_plan_revision']
+    mode: Literal['reviewed_revision', 'adaptation']
+    local_date: LocalDate
+    revision: Annotated[RevisionNumber, Field(strict=True)]
+    reason: ReviewReason
+    data: DraftReplacement | None = None
+
+    @model_validator(mode='after')
+    def only_adaptation_has_items(self):
+        if self.mode == 'reviewed_revision' and self.data is not None:
+            raise ValueError('Only an adaptation can supply replacement items')
+        return self
+
+
 DirectAction = Annotated[
     CreateTask | UpdateTask | CompleteTask | CreateGoal | CreateProject | UpdateProject | CreateEvent | UpdateEvent
     | SetAvailability | UpdateAvailability | GenerateDailyPlan | UpdateDraftPlan
     | SaveNote | UpdateNote | SaveMemory | UpdateMemory,
     Field(discriminator='operation'),
 ]
+
+OwnerProposalAction = Annotated[
+    ProposeTask | ProposeTaskDeletion | UpdateGoal | ProposeMemoryDeletion, Field(discriminator='operation'),
+]
+
+CommandAction = Annotated[DirectAction | OwnerProposalAction | ProposePlanRevision, Field(discriminator='operation')]
+
+OWNER_PROPOSAL_ACTIONS = MappingProxyType({
+    'propose_task': ProposeTask,
+    'propose_task_deletion': ProposeTaskDeletion,
+    'update_goal': UpdateGoal,
+    'propose_memory_deletion': ProposeMemoryDeletion,
+})
 
 
 class ObjectResult(BaseModel):

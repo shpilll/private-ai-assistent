@@ -5,19 +5,26 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from unicodedata import normalize
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import TypeAdapter
-from sqlalchemy import and_, func, literal_column, select
+from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.approvals.schemas import Decision, PlanResult, ProposalView, Reason, SubmissionResult, TASK_OPERATIONS, TaskResult
+from app.agent.actions import (
+    OWNER_PROPOSAL_ACTIONS, OwnerProposalAction, ProposeMemoryDeletion, ProposePlanRevision,
+    ProposeTask, ProposeTaskDeletion, UpdateGoal,
+)
+from app.approvals.schemas import (
+    Decision, OwnerActionResult, PlanResult, ProposalView, Reason, SubmissionResult, TASK_OPERATIONS, TaskResult,
+)
 from app.db.models import Category, Goal, OperationAudit, Project, Proposal, Task, WorkflowReceipt
 from app.db.records import InvalidReference, RecordMissing
-from app.knowledge.service import CoreCommand, CoreService, acquire_core_lock, resolve_task_area
+from app.knowledge.service import CoreCommand, CoreService, Operation, acquire_core_lock, resolve_task_area
+from app.memory.service import MemoryService
 from app.planning.models import DailyPlan
 from app.planning.schemas import DraftReplacement, PlanProposalSnapshot
 from app.planning.service import PlanService, elapsed_slot_diagnostics
@@ -26,6 +33,13 @@ from app.policy import Action, ExecutionContext, Origin, Outcome, issue_approved
 _PROPOSAL_TTL = timedelta(minutes=10)
 _SCOPED_ORIGINS = {Origin.AGENT, Origin.SCHEDULED}
 _TASK_LINKS = ("category_id", "project_id", "goal_id")
+_OWNER_ACTION = "owner_action"
+_OWNER_COMMAND = TypeAdapter(OwnerProposalAction)
+_OWNER_CORE_OPERATIONS = {
+    ProposeTask: (Task, Operation.CREATE, "task"),
+    ProposeTaskDeletion: (Task, Operation.DELETE, "task"),
+    UpdateGoal: (Goal, Operation.UPDATE, "goal"),
+}
 _EXPECTED_FAILURES = (RecordMissing, InvalidReference, HTTPException)
 _REASON = TypeAdapter(Reason)
 
@@ -70,8 +84,7 @@ def _proposal_digest(row: Proposal, *, request_digest: str | None = None) -> str
         "created_at": row.created_at.astimezone(timezone.utc).isoformat(),
         "expires_at": row.expires_at.astimezone(timezone.utc).isoformat(),
     }
-    if row.operation == Action.PLAN_ACTIVATE:
-        # A reviewed revision and an adaptation may produce the same kind of snapshot.
+    if row.operation in (Action.PLAN_ACTIVATE, _OWNER_ACTION):
         data["request_digest"] = request_digest
     return _digest(data)
 
@@ -96,6 +109,8 @@ def _proposal_view(row: Proposal, now: datetime) -> ProposalView:
         result = PlanResult(plan_id=row.result_plan_id)
     elif row.result_task_id is not None:
         result = TaskResult(task_id=row.result_task_id)
+    elif row.result_object_id is not None:
+        result = OwnerActionResult(object_type=row.result_object_type, object_id=row.result_object_id)
     return ProposalView(
         id=row.id, operation=row.operation, target_id=row.target_id, area_id=row.area_id,
         payload=row.payload, reason=row.reason, origin=row.origin, status=status,
@@ -161,6 +176,21 @@ class ProposalService:
         """Generate and seal the next draft in a single transaction."""
         return self._propose_plan(local_date, context=context, reason=reason, items=items)
 
+    def apply_plan_proposal(self, action: ProposePlanRevision, *, context: ExecutionContext) -> ProposalView:
+        """Seal a reviewed plan step within the structured command transaction."""
+        _require_owner(context)
+        if type(action) is not ProposePlanRevision:
+            raise HTTPException(422, "A reviewed plan action is required")
+        request = [action.mode, action.target_id, action.revision, action.if_match]
+        if action.mode == "adaptation":
+            request.append(action.data.model_dump(mode="json") if action.data is not None else None)
+        digest = _digest([context.actor, Action.PLAN_ACTIVATE, action.local_date.isoformat(), request, action.reason])
+        return self._apply_plan_proposal(
+            action.local_date, context=context, request_id=uuid4(), digest=digest, reason=action.reason,
+            revision=action.revision, if_match=action.if_match, target_id=action.target_id,
+            adaptation=action.mode == "adaptation", items=action.data,
+        )
+
     def _propose_plan(self, local_date: date, *, context: ExecutionContext, reason: str,
                       revision: int | None = None, if_match: str | None = None,
                       items: DraftReplacement | None = None) -> ProposalView:
@@ -172,48 +202,80 @@ class ProposalService:
                    if revision is None else ["reviewed_revision", revision, if_match])
         digest = _digest([context.actor, Action.PLAN_ACTIVATE, local_date.isoformat(), request, reason])
         with self.session.begin():
-            acquire_core_lock(self.session)
-            key = (context.origin.value, context.request_id)
-            receipt = self.session.get(WorkflowReceipt, key, with_for_update=True, populate_existing=True)
-            if receipt is not None:
-                if receipt.digest != digest:
-                    raise HTTPException(409, "Workflow request ID was already used with different input")
-                row = self._get_proposal(receipt.proposal_id)
-                if ((row.origin, row.request_id) != key or row.operation != Action.PLAN_ACTIVATE
-                        or receipt.proposal_digest != _proposal_digest(row, request_digest=digest)):
-                    raise HTTPException(409, "Plan proposal receipt does not match the saved proposal")
-                return _proposal_view(row, datetime.now(timezone.utc))
-
-            plans = PlanService(self.session)
-            if revision is None:
-                draft, tag = plans.generate_draft(local_date, context=context, items=items, require_active=True)
-                snapshot = plans.get_draft_for_proposal(draft.id, context=context, if_match=tag)
-            else:
-                snapshot = plans.get_draft_for_proposal(
-                    context=context, if_match=if_match, local_date=local_date, revision=revision,
-                )
-            plan = self.session.get(DailyPlan, snapshot.plan_id)
-            created_at = datetime.now(timezone.utc)
-            if elapsed := elapsed_slot_diagnostics(plan, now=created_at):
-                raise HTTPException(409, detail={
-                    "code": "plan_slots_elapsed", "message": "Review the draft after scheduled slots end",
-                    "diagnostics": [entry.model_dump(mode="json") for entry in elapsed],
-                })
-            receipt = WorkflowReceipt(origin=key[0], request_id=key[1], digest=digest)
-            row = self._seal_proposal(
-                context, receipt, action=Action.PLAN_ACTIVATE, target_id=snapshot.plan_id, area_id=None,
-                payload=snapshot.model_dump(mode="json"), reason=reason, versions={}, created_at=created_at,
+            return self._apply_plan_proposal(
+                local_date, context=context, request_id=context.request_id, digest=digest, reason=reason,
+                revision=revision, if_match=if_match, adaptation=revision is None, items=items,
             )
-            self.session.add(receipt)
+
+    def _apply_plan_proposal(self, local_date: date, *, context: ExecutionContext, request_id: UUID,
+                             digest: str, reason: str, revision: int | None, if_match: str | None,
+                             adaptation: bool, items: DraftReplacement | None, target_id: int | None = None) -> ProposalView:
+        acquire_core_lock(self.session)
+        key = (context.origin.value, request_id)
+        receipt = self.session.get(WorkflowReceipt, key, with_for_update=True, populate_existing=True)
+        if receipt is not None:
+            if receipt.digest != digest:
+                raise HTTPException(409, "Workflow request ID was already used with different input")
+            row = self._get_proposal(receipt.proposal_id)
+            if ((row.origin, row.request_id) != key or row.operation != Action.PLAN_ACTIVATE
+                    or receipt.proposal_digest != _proposal_digest(row, request_digest=digest)):
+                raise HTTPException(409, "Plan proposal receipt does not match the saved proposal")
             return _proposal_view(row, datetime.now(timezone.utc))
 
-    def _seal_proposal(self, context: ExecutionContext, receipt: WorkflowReceipt, *, action: Action,
+        plans = PlanService(self.session)
+        if adaptation:
+            if target_id is not None:
+                active, tag = plans.get_active(local_date, context=context)
+                if (active.id, active.revision) != (target_id, revision):
+                    raise RecordMissing()
+                if if_match != tag:
+                    raise HTTPException(412, "If-Match must be the exact current strong resource ETag")
+            draft, tag = plans.generate_draft(local_date, context=context, items=items, require_active=True)
+            snapshot = plans.get_draft_for_proposal(draft.id, context=context, if_match=tag)
+        else:
+            snapshot = plans.get_draft_for_proposal(
+                target_id, context=context, if_match=if_match, local_date=local_date, revision=revision,
+            )
+        plan = self.session.get(DailyPlan, snapshot.plan_id)
+        created_at = datetime.now(timezone.utc)
+        if elapsed := elapsed_slot_diagnostics(plan, now=created_at):
+            raise HTTPException(409, detail={
+                "code": "plan_slots_elapsed", "message": "Review the draft after scheduled slots end",
+                "diagnostics": [entry.model_dump(mode="json") for entry in elapsed],
+            })
+        receipt = WorkflowReceipt(origin=key[0], request_id=key[1], digest=digest)
+        row = self._seal_proposal(
+            context, receipt, action=Action.PLAN_ACTIVATE, target_id=snapshot.plan_id, area_id=None,
+            payload=snapshot.model_dump(mode="json"), reason=reason, versions={}, created_at=created_at,
+        )
+        self.session.add(receipt)
+        return _proposal_view(row, datetime.now(timezone.utc))
+
+    def apply_owner_proposal(self, action: OwnerProposalAction, *, context: ExecutionContext) -> ProposalView:
+        """Seal only a registered owner action within the structured command transaction."""
+        _require_owner(context)
+        if type(action) is not OWNER_PROPOSAL_ACTIONS.get(getattr(action, "operation", None)):
+            raise HTTPException(422, "A registered owner proposal action is required")
+        payload = action.model_dump(mode="json", warnings="error")
+        acquire_core_lock(self.session)
+        versions, _ = self._review_owner_action(action, context)
+        receipt = WorkflowReceipt(
+            origin=context.origin.value, request_id=uuid4(), digest=_digest([context.actor, _OWNER_ACTION, payload]),
+        )
+        row = self._seal_proposal(
+            context, receipt, action=_OWNER_ACTION, target_id=getattr(action, "target_id", None), area_id=None,
+            payload=payload, reason=action.reason, versions=versions, created_at=datetime.now(timezone.utc),
+        )
+        self.session.add(receipt)
+        return _proposal_view(row, datetime.now(timezone.utc))
+
+    def _seal_proposal(self, context: ExecutionContext, receipt: WorkflowReceipt, *, action: str,
                        target_id: int | None, area_id: int | None, payload: dict, reason: str,
                        versions: dict[str, str], created_at: datetime) -> Proposal:
         row = Proposal(
-            request_id=context.request_id, origin=context.origin.value, actor=context.actor,
+            request_id=receipt.request_id, origin=context.origin.value, actor=context.actor,
             allowed_actions=sorted(context.allowed_actions), allowed_area_ids=sorted(context.allowed_area_ids),
-            operation=action.value, target_id=target_id, area_id=area_id, payload=payload,
+            operation=action, target_id=target_id, area_id=area_id, payload=payload,
             reason=reason, expected_versions=versions, status="pending",
             created_at=created_at, expires_at=created_at + _PROPOSAL_TTL,
         )
@@ -253,6 +315,8 @@ class ProposalService:
                 row.status = "conflict"
             elif row.expires_at <= datetime.now(timezone.utc):
                 row.status = "expired"
+            elif row.operation == _OWNER_ACTION:
+                self._approve_owner_action(row, receipt, context)
             elif row.operation != Action.PLAN_ACTIVATE:
                 self._approve_task(row, receipt, context)
             elif (snapshot := self._verified_plan(row, context)) is None:
@@ -354,6 +418,120 @@ class ProposalService:
         row.status = "approved"
         row.result_task_id = task_id
 
+    def _approve_owner_action(self, row: Proposal, receipt: WorkflowReceipt, approver: ExecutionContext) -> None:
+        if (row.origin != Origin.OWNER_HTTP or row.actor != approver.actor
+                or row.allowed_actions or row.allowed_area_ids or row.area_id is not None
+                or receipt.scenario_key is not None):
+            row.status = "conflict"
+            return
+        try:
+            action = _OWNER_COMMAND.validate_python(row.payload)
+        except (ValueError, TypeError):
+            row.status = "conflict"
+            return
+        payload = action.model_dump(mode="json", warnings="error")
+        if (payload != row.payload or row.reason != action.reason or row.target_id != getattr(action, "target_id", None)
+                or receipt.digest != _digest([row.actor, _OWNER_ACTION, payload])):
+            row.status = "conflict"
+            return
+
+        try:
+            versions, command = self._review_owner_action(action, approver)
+            if versions != row.expected_versions:
+                row.status = "conflict"
+                return
+            if row.expires_at <= datetime.now(timezone.utc):
+                row.status = "expired"
+                return
+            # A domain rejection can roll back a partial flush without losing the terminal decision.
+            with self.session.begin_nested():
+                if command is None:
+                    saved = MemoryService(self.session).apply_delete(
+                        action.target_id, context=approver, if_match=action.if_match,
+                    )
+                    object_type = "memory"
+                else:
+                    _, _, object_type = _OWNER_CORE_OPERATIONS[type(action)]
+                    saved = CoreService(self.session, command.model).apply(
+                        command, approver, if_match=getattr(action, "if_match", None), require_if_match=True,
+                    )
+                object_id = saved.id
+        except _EXPECTED_FAILURES as error:
+            if isinstance(error.__cause__, SQLAlchemyError):
+                raise error.__cause__ from None
+            row.status = "conflict"
+            return
+
+        row.status = "approved"
+        row.result_object_id = object_id
+        row.result_object_type = object_type
+
+    def _review_owner_action(self, action: OwnerProposalAction, context: ExecutionContext) -> tuple[dict, CoreCommand | None]:
+        versions = {}
+        if isinstance(action, ProposeMemoryDeletion):
+            memory, tag = MemoryService(self.session).get(action.target_id, context=context)
+            if action.if_match != tag:
+                raise HTTPException(412, "If-Match must be the exact current strong resource ETag")
+            for model, record_id in ((Category, memory.category_id), (Project, memory.project_id)):
+                if record_id is not None:
+                    self._stamp_version(versions, model, record_id)
+            return versions, None
+
+        model, operation, _ = _OWNER_CORE_OPERATIONS[type(action)]
+        service = CoreService(self.session, model)
+        if isinstance(action, ProposeTask):
+            command = service.prepare(operation, values=action.data.model_dump())
+            service.review_owner_command(command, context, if_match=None)
+            self._stamp_task_links(versions, command.values)
+        else:
+            values = action.data if isinstance(action, UpdateGoal) else None
+            command = service.prepare(operation, record_id=action.target_id, values=values)
+            target = service.review_owner_command(command, context, if_match=action.if_match)
+            self._stamp_version(versions, model, target.id)
+            if model is Task:
+                self._stamp_task_links(versions, {name: getattr(target, name) for name in _TASK_LINKS})
+            else:
+                self._stamp_goal_links(versions, target, command.values)
+        return versions, command
+
+    def _stamp_goal_links(self, versions: dict, goal: Goal, values: Mapping) -> None:
+        old_category = goal.category_id
+        new_category = values.get("category_id", old_category)
+        for category_id in {old_category, new_category} - {None}:
+            self._stamp_version(versions, Category, category_id)
+        if old_category == new_category:
+            return
+        # A category move can change the effective area of linked projects and tasks.
+        project_ids = self.session.scalars(select(Project.id).where(Project.goal_id == goal.id)).all()
+        for project_id in project_ids:
+            self._stamp_task_links(versions, {"project_id": project_id})
+        tasks = self.session.scalars(select(Task).where(or_(Task.goal_id == goal.id, Task.project_id.in_(project_ids))))
+        for task in tasks:
+            self._stamp_version(versions, Task, task.id)
+            self._stamp_task_links(versions, {name: getattr(task, name) for name in _TASK_LINKS})
+
+    def _stamp_task_links(self, versions: dict, links: Mapping) -> None:
+        category_ids = {links.get("category_id")}
+        goal_ids = {links.get("goal_id")}
+        if (project_id := links.get("project_id")) is not None:
+            project = self._stamp_version(versions, Project, project_id)
+            category_ids.add(project.category_id)
+            goal_ids.add(project.goal_id)
+        for goal_id in goal_ids - {None}:
+            category_ids.add(self._stamp_version(versions, Goal, goal_id).category_id)
+        for category_id in category_ids - {None}:
+            self._stamp_version(versions, Category, category_id)
+
+    def _stamp_version(self, versions: dict, model, record_id: int):
+        version_column = literal_column(f"{model.__tablename__}.xmin::text")
+        query = select(model, version_column).where(model.id == record_id).execution_options(populate_existing=True)
+        result = self.session.execute(query).one_or_none()
+        if result is None:
+            raise InvalidReference()
+        row, version = result
+        versions[f"{model.__tablename__}/{record_id}"] = version
+        return row
+
     def _verified_plan(self, row: Proposal, approver: ExecutionContext) -> PlanProposalSnapshot | None:
         # Compare the persisted owner marker to the authenticated single owner.
         if (row.origin != Origin.OWNER_HTTP or row.actor != approver.actor
@@ -380,30 +558,19 @@ class ProposalService:
         """Capture the target and both current and prospective dependency paths."""
         versions = {}
 
-        def read(model, record_id):
-            version_column = literal_column(f"{model.__tablename__}.xmin::text")
-            query = (select(model, version_column).where(model.id == record_id)
-                     .execution_options(populate_existing=True))
-            result = self.session.execute(query).one_or_none()
-            if result is None:
-                raise InvalidReference()
-            row, version = result
-            versions[f"{model.__tablename__}/{record_id}"] = version
-            return row
-
         current = {}
         if command.record_id is not None:
-            task = read(Task, command.record_id)
+            task = self._stamp_version(versions, Task, command.record_id)
             current = {name: getattr(task, name) for name in _TASK_LINKS}
-        read(Category, area_id)
+        self._stamp_version(versions, Category, area_id)
         project_ids = {current.get("project_id"), command.values.get("project_id")} - {None}
         goal_ids = {current.get("goal_id"), command.values.get("goal_id")} - {None}
         for project_id in sorted(project_ids):
-            goal_id = read(Project, project_id).goal_id
+            goal_id = self._stamp_version(versions, Project, project_id).goal_id
             if goal_id is not None:
                 goal_ids.add(goal_id)
         for goal_id in sorted(goal_ids):
-            read(Goal, goal_id)
+            self._stamp_version(versions, Goal, goal_id)
         return versions
 
     def _active_task(self, scenario_key: str | None, area_id: int) -> int | None:

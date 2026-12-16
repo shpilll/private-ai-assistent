@@ -172,6 +172,35 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(conn.exec_driver_sql("SELECT request_id FROM agent_command_receipts").scalar_one(),
                              receipt.request_id)
 
+    def test_owner_action_proposal_migration_preserves_old_approval_storage(self):
+        command.upgrade(self.config, "0014_explicit_memory")
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("""
+                INSERT INTO proposals (id, request_id, origin, actor, allowed_actions, allowed_area_ids, operation,
+                                       target_id, payload, reason, expected_versions, status, created_at, expires_at,
+                                       decided_at, result_plan_id)
+                VALUES (gen_random_uuid(), gen_random_uuid(), 'owner_http', 'owner', '[]', '[]', 'plan_activate',
+                        17, '{}', 'Legacy plan fixture', '{}', 'approved', now(), now() + interval '10 min', now(), 17);
+                INSERT INTO workflow_receipts (origin, request_id, digest, proposal_id, proposal_digest)
+                SELECT origin, request_id, repeat('a', 64), id, repeat('b', 64) FROM proposals
+            """)
+            before = conn.exec_driver_sql("SELECT to_jsonb(p) FROM proposals p").scalar_one()
+            receipts = conn.exec_driver_sql("SELECT * FROM workflow_receipts").all()
+        command.upgrade(self.config, "head")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                             "0015_owner_action_proposals")
+            self.assertEqual(conn.exec_driver_sql(
+                "SELECT to_jsonb(p) - 'result_object_id' - 'result_object_type' FROM proposals p"
+            ).scalar_one(), before)
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
+        with Session(self.engine) as session:
+            proposal = ProposalService(session).decide(UUID(before["id"]), Decision.APPROVE,
+                                                       context=_issue_owner_context())
+            self.assertEqual(proposal.model_dump(mode="json")["result"], {"plan_id": 17})
+        with self.assertRaisesRegex(RuntimeError, "restore a verified pre-upgrade backup"):
+            command.downgrade(self.config, "0014_explicit_memory")
+
     def test_existing_database_preserves_content_and_collisions(self):
         command.upgrade(self.config, "0005_chat")
         with self.engine.begin() as conn:
@@ -434,7 +463,7 @@ class MigrationTests(unittest.TestCase):
         command.upgrade(self.config, "head")
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
-                             "0014_explicit_memory")
+                             "0015_owner_action_proposals")
             self.assertIsNone(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one())
             self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
             self.assertTrue(conn.exec_driver_sql("""
@@ -460,7 +489,8 @@ class MigrationTests(unittest.TestCase):
         with self.engine.connect() as conn:
             for table, rows in snapshots.items():
                 with self.subTest(table=table):
-                    record = "to_jsonb(t) - 'result_plan_id'" if table == "proposals" else "to_jsonb(t)"
+                    record = ("to_jsonb(t) - 'result_plan_id' - 'result_object_id' - 'result_object_type'"
+                              if table == "proposals" else "to_jsonb(t)")
                     if table == "notes":
                         record += " - 'version' - 'updated_at'"
                     self.assertEqual(conn.exec_driver_sql(

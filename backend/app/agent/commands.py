@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -10,8 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.agent.actions import DIRECT_ACTIONS, DIRECT_COMMAND_ORIGIN, DirectAction, ObjectResult, ObjectType
+from app.agent.actions import (
+    DIRECT_ACTIONS, DIRECT_COMMAND_ORIGIN, OWNER_PROPOSAL_ACTIONS, CommandAction,
+    ObjectResult, ObjectType, ProposePlanRevision,
+)
 from app.agent.models import AgentCommandReceipt
+from app.approvals.service import ProposalService
 from app.db.models import OperationAudit
 from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.service import acquire_core_lock
@@ -22,7 +26,7 @@ class CommandRequest(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
     request_id: UUID
-    actions: Annotated[tuple[DirectAction, ...], Field(min_length=1, max_length=8)]
+    actions: Annotated[tuple[CommandAction, ...], Field(min_length=1, max_length=8)]
 
 
 class ActionResult(BaseModel):
@@ -33,11 +37,20 @@ class ActionResult(BaseModel):
     objects: tuple[ObjectResult, ...]
 
 
+class ProposalActionResult(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    operation: Literal['propose_task', 'propose_task_deletion', 'update_goal', 'propose_memory_deletion',
+                       'propose_plan_revision']
+    object_type: Literal['proposal'] = 'proposal'
+    proposal_id: UUID
+
+
 class CommandReceipt(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
     request_id: UUID
-    results: tuple[ActionResult, ...]
+    results: tuple[ActionResult | ProposalActionResult, ...]
 
 
 def _digest(request: CommandRequest) -> str:
@@ -83,7 +96,13 @@ class CommandService:
             # Do not let a driver exception expose input in SQL parameters.
             raise HTTPException(500, 'Command transaction failed') from None
 
-    def _apply(self, action: DirectAction, context: ExecutionContext) -> ActionResult:
+    def _apply(self, action: CommandAction, context: ExecutionContext) -> ActionResult | ProposalActionResult:
+        if type(action) is ProposePlanRevision:
+            proposal = ProposalService(self.session).apply_plan_proposal(action, context=context)
+            return ProposalActionResult(operation=action.operation, proposal_id=proposal.id)
+        if type(action) is OWNER_PROPOSAL_ACTIONS.get(action.operation):
+            proposal = ProposalService(self.session).apply_owner_proposal(action, context=context)
+            return ProposalActionResult(operation=action.operation, proposal_id=proposal.id)
         entry = DIRECT_ACTIONS.get(action.operation)
         if entry is None or type(action) is not entry.schema:
             raise HTTPException(422, 'Unregistered command action')
