@@ -137,13 +137,23 @@ class MemoryService:
         self.session.flush()
         return _memory_view(entry, note)
 
-    def apply_delete(self, target_id: int, *, context: ExecutionContext, if_match: str | None) -> MemoryView:
-        """Delete the reviewed target and audit within the caller's transaction."""
+    def review_delete(self, target_id: int, *, context: ExecutionContext, if_match: str) -> MemoryView:
+        """Validate the deletion target and hold any linked Note lock until transaction end."""
+        _, _, view = self._review_delete(target_id, context=context, if_match=if_match)
+        return view
+
+    def _review_delete(self, target_id: int, *, context: ExecutionContext,
+                       if_match: str | None) -> tuple[MemoryEntry, Note | None, MemoryView]:
         _owner(context)
         acquire_core_lock(self.session)
         entry, note = self._target(target_id)
         view = _memory_view(entry, note)
         _confirm(if_match, _memory_etag(view))
+        return entry, note, view
+
+    def apply_delete(self, target_id: int, *, context: ExecutionContext, if_match: str | None) -> MemoryView:
+        """Delete the reviewed target and audit within the caller's transaction."""
+        entry, note, view = self._review_delete(target_id, context=context, if_match=if_match)
         # Deleting a Note cascades to its chunks and the owning memory metadata.
         self.session.delete(note if note is not None else entry)
         self.session.add(OperationAudit(

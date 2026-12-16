@@ -469,9 +469,9 @@ class ProposalService:
     def _review_owner_action(self, action: OwnerProposalAction, context: ExecutionContext) -> tuple[dict, CoreCommand | None]:
         versions = {}
         if isinstance(action, ProposeMemoryDeletion):
-            memory, tag = MemoryService(self.session).get(action.target_id, context=context)
-            if action.if_match != tag:
-                raise HTTPException(412, "If-Match must be the exact current strong resource ETag")
+            memory = MemoryService(self.session).review_delete(
+                action.target_id, context=context, if_match=action.if_match,
+            )
             for model, record_id in ((Category, memory.category_id), (Project, memory.project_id)):
                 if record_id is not None:
                     self._stamp_version(versions, model, record_id)

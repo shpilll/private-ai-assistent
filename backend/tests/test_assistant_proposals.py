@@ -20,7 +20,8 @@ from app.agent.tools import registry
 from app.approvals.schemas import Decision
 from app.approvals.service import ProposalService
 from app.db.database import Base, make_engine
-from app.db.models import OperationAudit, Proposal, Task, WorkflowReceipt
+from app.db.models import Chunk, Note, OperationAudit, Proposal, Task, WorkflowReceipt
+from app.db.search import IndexStore
 from app.knowledge.service import CoreService, Operation, acquire_core_lock
 from app.main import app
 from app.planning.models import DailyPlan
@@ -298,6 +299,59 @@ class AssistantProposalTests(unittest.TestCase):
         self.call('GET', path, expected=404)
         self.call('GET', f'/api/memory/notes/{note_id}', expected=404)
         self.assertEqual(self.audits(), [('save_memory', 'memory', memory), ('delete_memory', 'memory', memory)])
+
+    def test_memory_deletion_expires_while_waiting_for_index_publisher_note_lock(self):
+        memory = self.execute({'operation': 'save_memory', 'data': {
+            'kind': 'note', 'title': 'Fixture', 'body': 'Synthetic indexed note',
+        }}).results[0].objects[0].object_id
+        path = f'/api/memory/{memory}'
+        store = IndexStore(self.engine)
+        snapshot = store.candidate('notes', 'fixture-profile')
+        self.assertTrue(store.publish(snapshot, 'fixture-profile', [
+            {'start': 0, 'text': snapshot.body, 'embedding': [0.25] * 1536},
+        ]))
+        before = self.call('GET', path)
+        note_path = f'/api/memory/notes/{snapshot.id}'
+        note_before = self.call('GET', note_path)
+        identifier = self.execute(self.addressed('propose_memory_deletion', path)).results[0].proposal_id
+        expiry = datetime.fromisoformat(self.proposal(identifier)['expires_at'])
+
+        class ReviewClock(datetime):
+            instant = expiry - timedelta(seconds=1)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz)
+
+        with patch('app.approvals.service.datetime', ReviewClock), ThreadPoolExecutor(max_workers=1) as pool:
+            with Session(self.engine) as publisher, publisher.begin():
+                # The index publisher takes the Note lock without the core lock.
+                publisher.get(Note, snapshot.id, with_for_update=True)
+                pid = publisher.scalar(text('SELECT pg_backend_pid()'))
+                approval = pool.submit(self.client.post, f'/api/proposals/{identifier}/approve')
+                with self.engine.connect() as observer:
+                    check_waiter = text("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_locks WHERE NOT granted AND :holder = ANY(pg_blocking_pids(pid))
+                        )
+                    """)
+                    deadline = monotonic() + 5
+                    while not observer.scalar(check_waiter, {'holder': pid}):
+                        self.assertLess(monotonic(), deadline, 'Approval did not wait for the Note lock')
+                        sleep(0.01)
+                ReviewClock.instant = expiry + timedelta(seconds=1)
+            response = approval.result(timeout=5)
+
+        self.assertEqual(response.status_code, 409, response.text)
+        terminal = response.json()
+        self.assertEqual((terminal['status'], terminal['result']), ('expired', None))
+        self.assertEqual(self.decide(identifier, expected=409), terminal)
+        self.assertEqual(self.call('GET', path).json(), before.json())
+        self.assertEqual(self.call('GET', path).headers['ETag'], before.headers['ETag'])
+        self.assertEqual(self.call('GET', note_path).json(), note_before.json())
+        with Session(self.engine) as db:
+            self.assertEqual(db.execute(select(Chunk.note_id, Chunk.text)).all(), [(snapshot.id, snapshot.body)])
+        self.assertEqual(self.audits(), [('save_memory', 'memory', memory)])
 
     def test_plan_review_requires_exact_draft_and_replays_legacy_plan_result(self):
         draft = self.call('POST', f'{PLANS}/draft', expected=201)
