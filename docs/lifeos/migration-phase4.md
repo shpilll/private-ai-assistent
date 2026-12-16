@@ -30,13 +30,22 @@ function Invoke-LifeOSQuery([string]$container, [string]$database, [string]$quer
     ($result | Out-String).Trim()
 }
 
-function Assert-LifeOSRunningDatabase([string[]]$compose, [string]$container, [string]$database) {
-    $query = "SELECT current_database() || '|' || extract(epoch from pg_postmaster_start_time())::text"
+function Assert-LifeOSDatabaseConnection(
+    [string[]]$compose, [string]$container, [string]$database, [switch]$Running
+) {
+    $query = "SELECT current_database() || '|' || current_setting('port') || '|' || extract(epoch from pg_postmaster_start_time())::text"
     $expected = Invoke-LifeOSQuery $container $database $query
-    $code = 'import sys; from sqlalchemy import create_engine; from app.db.database import database_url; engine = create_engine(database_url()); print(engine.connect().exec_driver_sql(sys.argv[1]).scalar_one())'
+    $code = 'import sys; from app.db.database import make_engine; engine = make_engine(); print(engine.connect().exec_driver_sql(sys.argv[1]).scalar_one())'
     foreach ($service in @('api', 'indexer')) {
-        $actual = Invoke-ComposeStep @compose exec -T $service python -c $code $query | Out-String
-        if ($actual.Trim() -cne $expected) { throw 'Running services must connect to the verified source database.' }
+        $actual = if ($Running) {
+            Invoke-ComposeStep @compose exec -T $service python -c $code $query | Out-String
+        } else {
+            Invoke-ComposeStep @compose run --rm --no-deps --pull never -T --entrypoint python `
+                $service -c $code $query | Out-String
+        }
+        if ($actual.Trim() -cne $expected) {
+            throw "$service must connect to the verified PostgreSQL instance and database."
+        }
     }
 }
 
@@ -77,9 +86,8 @@ function Assert-LifeOSSourceTarget {
     }
 }
 
-function Assert-LifeOSCandidateHead([string[]]$compose, [string]$database, [string]$hostname) {
-    $heads = Invoke-ComposeStep @compose run --rm --no-deps --pull never `
-        -e "POSTGRES_DB=$database" -e "POSTGRES_HOST=$hostname" api alembic heads | Out-String
+function Assert-LifeOSCandidateHead([string[]]$compose) {
+    $heads = Invoke-ComposeStep @compose run --rm --no-deps --pull never --entrypoint alembic api heads | Out-String
     if ($heads.Trim() -cne '0015_owner_action_proposals (head)') {
         throw 'Expected a single 0015_owner_action_proposals (head) in the selected candidate API image.'
     }
@@ -135,7 +143,7 @@ if (-not $sourceDb -or $sourceHost -cne 'db' -or -not $sourceDbContainer -or -no
 if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0012_plan_proposals') {
     throw 'Expected 0012 in the recorded source database.'
 }
-Assert-LifeOSRunningDatabase $source $sourceDbContainer $sourceDb
+Assert-LifeOSDatabaseConnection $source $sourceDbContainer $sourceDb -Running
 Assert-LifeOSSourceTarget
 
 $stamp = [guid]::NewGuid().ToString('N')
@@ -211,14 +219,15 @@ Invoke-ComposeStep @labCompose build api
 if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0012_plan_proposals') {
     throw 'Expected a restored 0012 database before migration.'
 }
-Assert-LifeOSCandidateHead $labCompose $labDb 'db'
-Invoke-ComposeStep @labCompose run --rm --no-deps --pull never -e "POSTGRES_DB=$labDb" -e 'POSTGRES_HOST=db' `
-    api alembic upgrade 0015_owner_action_proposals
+Assert-LifeOSCandidateHead $labCompose
+Assert-LifeOSDatabaseConnection $labCompose $labContainer $labDb
+Invoke-ComposeStep @labCompose run --rm --no-deps --pull never --entrypoint alembic api upgrade 0015_owner_action_proposals
 if ((Invoke-LifeOSQuery $labContainer $labDb $revisionQuery) -ne '0015_owner_action_proposals') {
     throw 'Expected the Phase 4 head after rehearsal.'
 }
 if ((Invoke-LifeOSQuery $labContainer $labDb $counts) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
-Invoke-ComposeStep @labCompose up -d --wait --no-build --pull never api indexer
+Assert-LifeOSDatabaseConnection $labCompose $labContainer $labDb
+Invoke-ComposeStep @labCompose up -d --wait --no-build --pull never --no-deps api indexer
 Test-LifeOSOwner $labCompose $labOwner '/api/proposals'
 Test-LifeOSOwner $labCompose $labOwner '/api/schedule/settings'
 ```
@@ -227,7 +236,7 @@ Check the representative records against the private baseline, including saved v
 
 ## 4. Upgrade the verified source
 
-Proceed after the isolated rehearsal passes. Reconfirm the writers are paused. Check the saved archive hash, the source container and both app services' effective database settings. Verify the only Alembic head in the API image built for cutover. The one-off Alembic command pins the captured host and database and applies the target revision before the candidate starts serving requests. Check the revision directly in the recorded source database before and after the migration.
+Proceed after the isolated rehearsal passes. Reconfirm the writers are paused. Check the saved archive hash, the source container and both app services' effective database settings. Verify the only Alembic head in the API image built for cutover. The read-only probes use each selected service image and its effective PostgreSQL connection, including any `POSTGRES_PORT` override. Run the migration and start the services with the same Compose settings used by the probes. The entrypoint override keeps the probes from starting the application or running migrations. Check the revision directly in the recorded source database before and after the migration.
 
 ```powershell
 Assert-LifeOSBackupHash $archive
@@ -239,14 +248,15 @@ if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0012_p
     throw 'Expected 0012 immediately before applying the upgrade.'
 }
 Assert-LifeOSSourceTarget
-Assert-LifeOSCandidateHead $candidate $sourceDb $sourceHost
-Invoke-ComposeStep @candidate run --rm --no-deps --pull never -e "POSTGRES_DB=$sourceDb" -e "POSTGRES_HOST=$sourceHost" `
-    api alembic upgrade 0015_owner_action_proposals
+Assert-LifeOSCandidateHead $candidate
+Assert-LifeOSDatabaseConnection $candidate $sourceDbContainer $sourceDb
+Invoke-ComposeStep @candidate run --rm --no-deps --pull never --entrypoint alembic api upgrade 0015_owner_action_proposals
 if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $revisionQuery) -ne '0015_owner_action_proposals') {
     throw 'Expected the Phase 4 head in the recorded source database.'
 }
 if ((Invoke-LifeOSQuery $sourceDbContainer $sourceDb $counts) -ne $baselineCounts) { throw 'The upgrade changed the baseline counts.' }
 Assert-LifeOSSourceTarget
+Assert-LifeOSDatabaseConnection $candidate $sourceDbContainer $sourceDb
 Invoke-ComposeStep @candidate up -d --wait --no-build --pull never --no-deps api indexer
 Test-LifeOSOwner $candidate $owner '/api/proposals'
 Test-LifeOSOwner $candidate $owner '/api/schedule/settings'
@@ -256,7 +266,7 @@ Read representative records in the upgraded installation. Resume normal writes a
 
 ## 5. Restore and start the pinned Phase 3 image for rollback
 
-Phase 4 migrations require a pre-upgrade backup for recovery. Stop external writers and the candidate. Keep the upgraded database for reconciling changes since backup. Restore into a new empty database, verify its `0012` revision and baseline data, then start the preserved Phase 3 image against that restored database.
+Phase 4 migrations require a pre-upgrade backup for recovery. Stop external writers and the candidate. Use this procedure after a completed cutover or a failed upgrade. Keep the original database at its current revision for reconciliation and diagnosis. Restore into a new empty database, verify its `0012` revision and baseline data, then start the preserved Phase 3 image against that restored database.
 
 In a fresh shell, set the same deployment variables and run section 1. Set `$stamp` to the identifier in the chosen `lifeos-<stamp>.dump`. Run the following in a dedicated shell so its database override cannot affect another operation.
 
@@ -276,8 +286,10 @@ if (-not $dbContainer -or $savedSource.project -cne $project -or $savedSource.co
 $sourceConfig = Invoke-ComposeStep @candidate config --format json | Out-String | ConvertFrom-Json
 Assert-LifeOSDatabaseTarget $sourceConfig $savedSource.database 'db'
 Remove-Variable sourceConfig
-if ((Invoke-LifeOSQuery $dbContainer $savedSource.database $revisionQuery) -cne '0015_owner_action_proposals') {
-    throw 'Expected the upgraded database at 0015.'
+$originalRevision = Invoke-LifeOSQuery $dbContainer $savedSource.database $revisionQuery
+if ($originalRevision -cnotin @('0012_plan_proposals', '0013_agent_commands',
+                                '0014_explicit_memory', '0015_owner_action_proposals')) {
+    throw 'Expected a single known Phase 3 or Phase 4 revision in the original database.'
 }
 $saved = Get-Content -LiteralPath "$archive.image.json" -Raw | ConvertFrom-Json
 if ($saved.image -cne "lifeos-phase3-rollback:${stamp}" -or $saved.id -cnotmatch '^sha256:[0-9a-f]{64}$') {
@@ -313,8 +325,9 @@ if ($selected.services.api.image -ne $saved.image -or $selected.services.indexer
     throw 'Both app services must select the pinned image.'
 }
 Remove-Variable selected
-$recovered = Invoke-ComposeStep @rollback run --rm --no-deps --pull never api alembic current | Out-String
+$recovered = Invoke-ComposeStep @rollback run --rm --no-deps --pull never --entrypoint alembic api current | Out-String
 if ($recovered.Trim() -ne '0012_plan_proposals (head)') { throw 'Expected the original revision on recovery.' }
+Assert-LifeOSDatabaseConnection $rollback $dbContainer $recoveredDb
 Invoke-ComposeStep @rollback up -d --wait --no-deps --no-build --pull never --force-recreate api indexer
 $recoveryOwner = Get-Credential -UserName owner -Message 'Recovered LifeOS owner password'
 foreach ($service in @('api', 'indexer')) {
@@ -323,7 +336,7 @@ foreach ($service in @('api', 'indexer')) {
         throw 'Recovery must be running the archived image ID.'
     }
 }
-Assert-LifeOSRunningDatabase $rollback $dbContainer $recoveredDb
+Assert-LifeOSDatabaseConnection $rollback $dbContainer $recoveredDb -Running
 Test-LifeOSOwner $rollback $recoveryOwner '/api/proposals'
 Test-LifeOSOwner $rollback $recoveryOwner '/api/categories'
 ```
