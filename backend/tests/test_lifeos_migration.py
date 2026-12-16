@@ -1,4 +1,5 @@
 """Exercise Alembic against uniquely named disposable PostgreSQL databases."""
+from datetime import date
 import os
 import unittest
 from unittest.mock import patch
@@ -172,21 +173,55 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(conn.exec_driver_sql("SELECT request_id FROM agent_command_receipts").scalar_one(),
                              receipt.request_id)
 
-    def test_owner_action_proposal_migration_preserves_old_approval_storage(self):
-        command.upgrade(self.config, "0014_explicit_memory")
+    def test_phase3_upgrade_preserves_original_plan_seal_and_replays(self):
+        command.upgrade(self.config, "0012_plan_proposals")
+        # Proposal and receipt captured from the running 0012 image after an approval.
+        proposal_id = UUID("2a13378f-1168-4598-8530-d8939030a2ee")
+        request_id = UUID("0e242853-0454-4a4a-b1ef-d368b7803c65")
+        etag = '"b53814b9a4bd825515483a709cc64dc2915ae9de2cc083291b61063820474a1c"'
+        reason = "Synthetic historical Phase 3 approval"
+        digest = "62ca3f585674d7cf0a88ff92c1a34903f9b1aea8895dfe146878eb7495259039"
+        seal = "daa77d7ae359e3ff97de0f87a4f6f410a9188dfa2315cf5dd83df29a6fdb498b"
         with self.engine.begin() as conn:
             conn.exec_driver_sql("""
+                UPDATE categories SET autonomy_level = 'L0', strategic_priority = 1, active = false WHERE id = 2;
+                INSERT INTO daily_plans (local_date, timezone, revision, status, captured_context, content, approved_at)
+                VALUES ('2035-02-13', 'UTC', 1, 'active', '{"mode":"automatic"}',
+                        '{"items":[{"task_id":1,"title":"Saved task"}]}', '2026-12-15T11:26:46.808846Z'),
+                       ('2035-02-13', 'UTC', 2, 'draft', '{}', '{}', NULL)
+            """)
+            conn.execute(text("""
                 INSERT INTO proposals (id, request_id, origin, actor, allowed_actions, allowed_area_ids, operation,
                                        target_id, payload, reason, expected_versions, status, created_at, expires_at,
                                        decided_at, result_plan_id)
-                VALUES (gen_random_uuid(), gen_random_uuid(), 'owner_http', 'owner', '[]', '[]', 'plan_activate',
-                        17, '{}', 'Legacy plan fixture', '{}', 'approved', now(), now() + interval '10 min', now(), 17);
+                VALUES (:id, :request, 'owner_http', 'owner', '[]', '[]', 'plan_activate',
+                        1, jsonb_build_object('etag', CAST(:etag AS text), 'plan_id', 1, 'revision', 1,
+                                             'local_date', '2035-02-13', 'active_base', NULL,
+                                             'dependency_digest',
+                                             'accc4d2fb2397cc8619f2771d8c0f7535b2551b7a1c4d3f5b0326affb863dfdf'),
+                        :reason, '{}', 'approved', '2026-12-15T11:26:46.770252Z', '2026-12-15T11:36:46.770252Z',
+                        '2026-12-15T11:26:46.809112Z', 1)
+            """), {"id": proposal_id, "request": request_id, "etag": etag, "reason": reason})
+            conn.execute(text("""
                 INSERT INTO workflow_receipts (origin, request_id, digest, proposal_id, proposal_digest)
-                SELECT origin, request_id, repeat('a', 64), id, repeat('b', 64) FROM proposals
-            """)
+                VALUES ('owner_http', :request, :digest, :id, :seal)
+            """), {"id": proposal_id, "request": request_id, "digest": digest, "seal": seal})
             before = conn.exec_driver_sql("SELECT to_jsonb(p) FROM proposals p").scalar_one()
             receipts = conn.exec_driver_sql("SELECT * FROM workflow_receipts").all()
+            plans = conn.exec_driver_sql("SELECT * FROM daily_plans ORDER BY id").all()
+            areas = conn.exec_driver_sql("SELECT * FROM categories ORDER BY id").all()
+
         command.upgrade(self.config, "head")
+        with Session(self.engine) as session:
+            service = ProposalService(session)
+            with patch('app.policy.uuid4', return_value=request_id):
+                submission_context = _issue_owner_context()
+            replay = service.propose_plan(date(2035, 2, 13), 1, context=submission_context,
+                                          if_match=etag, reason=reason)
+            decided = service.decide(proposal_id, Decision.APPROVE, context=_issue_owner_context())
+            self.assertEqual(replay.model_dump(mode="json"), decided.model_dump(mode="json"))
+            self.assertEqual((decided.id, decided.status), (proposal_id, "approved"))
+            self.assertEqual(decided.model_dump(mode="json")["result"], {"plan_id": 1})
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
                              "0015_owner_action_proposals")
@@ -194,12 +229,14 @@ class MigrationTests(unittest.TestCase):
                 "SELECT to_jsonb(p) - 'result_object_id' - 'result_object_type' FROM proposals p"
             ).scalar_one(), before)
             self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
-        with Session(self.engine) as session:
-            proposal = ProposalService(session).decide(UUID(before["id"]), Decision.APPROVE,
-                                                       context=_issue_owner_context())
-            self.assertEqual(proposal.model_dump(mode="json")["result"], {"plan_id": 17})
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM daily_plans ORDER BY id").all(), plans)
+            self.assertEqual(conn.exec_driver_sql("SELECT * FROM categories ORDER BY id").all(), areas)
+            self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM operation_audit").scalar_one(), 0)
+        with self.assertRaises(IntegrityError) as raised, self.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE daily_plans SET status = 'active', approved_at = now() WHERE id = 2")
+        self.assertEqual(raised.exception.orig.diag.constraint_name, "daily_plans_one_active")
         with self.assertRaisesRegex(RuntimeError, "restore a verified pre-upgrade backup"):
-            command.downgrade(self.config, "0014_explicit_memory")
+            command.downgrade(self.config, "0012_plan_proposals")
 
     def test_existing_database_preserves_content_and_collisions(self):
         command.upgrade(self.config, "0005_chat")

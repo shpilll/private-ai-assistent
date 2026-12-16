@@ -8,7 +8,11 @@ A single-user workspace for turning personal notes into answers and tasks. Uploa
 
 ## Run locally
 
-**Upgrading an existing installation?** If the database is on `0009_proposal_snapshot`, use the [Phase 3 upgrade runbook](docs/lifeos/migration-phase3.md). Preserve the running Phase 2 image and take a database backup. Rehearse the upgrade to `0012_plan_proposals` on an isolated restore and verify owner login before starting the candidate. The API applies migrations automatically at startup. Earlier installations start with the [Phase 1 upgrade](docs/lifeos/migration.md) from `0005_chat` or the [Phase 2 upgrade](docs/lifeos/migration-phase2.md) from `0006_lifeos_core`.
+**Upgrading an existing installation?** If the database is on `0012_plan_proposals`, follow the [Phase 4 upgrade and rollback runbook](docs/lifeos/migration-phase4.md) before launching the new API. For earlier revisions, start with the runbook for your current database and work forward through each phase. The API applies migrations automatically at startup.
+
+- `0009_proposal_snapshot` · [Phase 3 upgrade](docs/lifeos/migration-phase3.md)
+- `0006_lifeos_core` · [Phase 2 upgrade](docs/lifeos/migration-phase2.md)
+- `0005_chat` · [Phase 1 upgrade](docs/lifeos/migration.md)
 
 ### Fresh install
 
@@ -94,6 +98,7 @@ The [Swagger UI](http://127.0.0.1:8000/docs) includes request schemas and lets y
 | Search and answer | `POST /api/rag/search` returns matching passages. `POST /api/rag/ask` returns an answer and sources. Both accept `question`, `limit`, and optional `kind` and `category_id`. |
 | Stream chat | `POST /api/chats` creates an empty conversation. List conversations with `GET /api/chats` or read one at `GET /api/chats/{id}`. Send a `message` and UUID `request_id` to `POST /api/chats/{id}/messages`. Each NDJSON line contains a `delta`, `tool`, `done`, or `error` event. `tool` reports a supported tool. New `done` events carry a transient reply with an empty `confirmations` array. A request ID for a saved turn replays only with the original message. Retrying a new turn runs it again. |
 | Run one agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply and tool results, with an empty `confirmations` array. Use `POST /api/agent/confirmations/{action_id}` with `{"confirm":true}` or `{"confirm":false}` only to resolve an existing legacy request. |
+| Use the Phase 4 assistant | Select an explicit mode on the API, review typed previews, and send owner-selected actions to the structured command endpoint. See the [API contract and examples](docs/lifeos/phase4.md). |
 | Manage schedules and plans | Choose an IANA zone at `/api/schedule/settings`. Record commitments at `/api/events` and availability at `/api/availability`. Read `/api/schedule` and draft, revise and review plans at `/api/plans/{local_date}`. See the [Phase 3 API contract and example](docs/lifeos/phase3.md). |
 | Review and decide on proposals | `GET /api/proposals` lists task and plan proposals. `GET /api/proposals/{id}` reads one. After review, the owner can `POST` to `/{id}/approve` or `/{id}/reject` under `/api/proposals`. See the [Phase 2 policy and API contract](docs/lifeos/phase2.md). |
 
