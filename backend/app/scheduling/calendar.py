@@ -1,6 +1,7 @@
 """Local day boundaries and conservative calendar interval arithmetic."""
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
 from zoneinfo import ZoneInfo
@@ -62,9 +63,32 @@ def interval_json(start: datetime, end: datetime) -> dict:
     return Interval(start_at=start, end_at=end).model_dump(mode='json')
 
 
+class UnresolvedOpenEventEnd(Exception):
+    pass
+
+
+def open_event_cutoff(start_at: datetime, *, window_start: datetime, zone: ZoneInfo) -> datetime:
+    """Resolve the end of the event's start day if it can affect the requested interval."""
+    try:
+        day = start_at.astimezone(zone).date()
+        midnight = datetime.combine(day + timedelta(days=1), time.min)
+        # If both interpretations of the next midnight precede the request, even
+        # a repeated or skipped midnight cannot create uncertainty in its window.
+        latest_end = max(midnight.replace(tzinfo=zone, fold=fold).astimezone(UTC) for fold in (0, 1))
+        if latest_end <= window_start:
+            return latest_end
+        bounds = day_window(day, zone)
+    except (HTTPException, OverflowError, ValueError):
+        raise UnresolvedOpenEventEnd() from None
+    if not bounds.start_at <= start_at < bounds.end_at:
+        raise UnresolvedOpenEventEnd()
+    return bounds.end_at
+
+
 def capacity_for_day(
     window: Interval, events: list[EventView], availability: list[AvailabilityView], *,
     diagnostic_limit: int | None = None,
+    open_event_end: Callable[[datetime], datetime] | None = None,
 ) -> tuple[list[Interval], list[Interval], list[Diagnostic]]:
     """Sweep the clipped half-open intervals in UTC with busy taking precedence."""
     changes: dict[datetime, Counter] = defaultdict(Counter)
@@ -84,11 +108,15 @@ def capacity_for_day(
     fixed: list[EventView] = []
     for row in events:
         if row.end_at is None:
-            mark('unknown', row.start_at, window.end_at)
+            end = min(window.end_at, open_event_end(row.start_at)) if open_event_end else window.end_at
+            start = max(row.start_at, window.start_at)
+            if end <= start:
+                continue
+            mark('unknown', start, end)
             if diagnostic_limit is None or len(diagnostics) < diagnostic_limit:
                 diagnostics.append(Diagnostic(
                     code='open_ended_event', message='The rest of the start day has uncertain capacity',
-                    metadata={'event_id': row.id, **interval_json(max(row.start_at, window.start_at), window.end_at)},
+                    metadata={'event_id': row.id, **interval_json(start, end)},
                 ))
             continue
         mark('busy', row.start_at, row.end_at)

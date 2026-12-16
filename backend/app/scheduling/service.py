@@ -1,7 +1,8 @@
 """Owner-only calendar writes and transaction-neutral calendar reads."""
 
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -13,7 +14,7 @@ from app.db.models import Category
 from app.db.records import InvalidReference, RecordMissing
 from app.knowledge.service import acquire_core_lock, resource_etag
 from app.policy import ExecutionContext, Origin
-from app.scheduling.calendar import capacity_for_day, day_window, interval_json, local_dates
+from app.scheduling.calendar import capacity_for_day, day_window, interval_json, local_dates, open_event_cutoff
 from app.scheduling.models import Availability, Event, SchedulingSettings
 from app.scheduling.schemas import (
     AvailabilityBatch, AvailabilityPatch, AvailabilityView, CalendarDay, Diagnostic, EventInput, EventPatch,
@@ -326,16 +327,26 @@ class ScheduleService:
         return bool(self.session.scalar(select(query.exists())))
 
     def read_capacity(self, window: Interval, *, context: ExecutionContext, diagnostic_limit: int,
-                      open_ended_since: datetime | None = None):
+                      exact_zone: ZoneInfo | None = None):
         """Calculate capacity using the complete geometry inside the requested window."""
         _owner(context)
         acquire_core_lock(self.session, shared=True)
+        open_ended_since = None
+        open_event_end = None
+        if exact_zone is not None:
+            # The next local midnight is at most 24 wall hours after the start.
+            # Two UTC offsets each have magnitude below 24 hours, so a preceding
+            # open event more than 72 real hours back cannot extend into this window.
+            lookback = min(timedelta(days=3), window.start_at - datetime.min.replace(tzinfo=UTC))
+            open_ended_since = window.start_at - lookback
+            open_event_end = partial(open_event_cutoff, window_start=window.start_at, zone=exact_zone)
         events = [EventView.model_validate(row) for row in
                   self._event_rows(window.start_at, window.end_at, scheduled_only=True,
                                    open_ended_since=open_ended_since)]
         rows = self._availability_rows(window.start_at, window.end_at)
         availability = [AvailabilityView.model_validate(row) for row in rows]
-        free, unknown, diagnostics = capacity_for_day(window, events, availability, diagnostic_limit=diagnostic_limit)
+        free, unknown, diagnostics = capacity_for_day(window, events, availability, diagnostic_limit=diagnostic_limit,
+                                                      open_event_end=open_event_end)
         return rows, free, unknown, diagnostics
 
     def list_availability(self, start: date, end: date, *, context: ExecutionContext) -> list[AvailabilityView]:

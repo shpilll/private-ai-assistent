@@ -1,6 +1,6 @@
 """Bounded model-facing views over the owner read services."""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from itertools import islice
 from typing import Annotated
 from zoneinfo import ZoneInfo
@@ -24,7 +24,7 @@ from app.memory.service import MemoryService
 from app.planning.schemas import RevisionNumber
 from app.planning.service import PlanService
 from app.rag.service import retrieve
-from app.scheduling.calendar import day_window, local_dates
+from app.scheduling.calendar import UnresolvedOpenEventEnd, day_window, local_dates
 from app.scheduling.schemas import Interval, LocalDate, UtcTimestamp
 from app.scheduling.service import ScheduleService
 
@@ -165,30 +165,6 @@ def _windows(db, context, args):
                     "Provide an ordered range of up to 31 local days or exact timestamps with UTC offsets.")
 
 
-def _capacity_windows(db, service, context, args):
-    windows = _windows(db, context, args)
-    if args.start_at is None:
-        for day in windows:
-            yield day, day.start_at
-        return
-
-    span, = windows
-    zone = _configured_zone(db, context)
-    if zone is None:
-        if service.has_preceding_open_event(span.start_at, context=context):
-            raise ToolIssue("clarification", "timezone_required",
-                            "Set an IANA timezone or give the earlier open event an exact end time.")
-        yield span, span.start_at
-        return
-
-    first = span.start_at.astimezone(zone).date()
-    last = (span.end_at - datetime.resolution).astimezone(zone).date()
-    for offset in range((last - first).days + 1):
-        day = day_window(first + timedelta(days=offset), zone)
-        yield Interval(start_at=max(day.start_at, span.start_at),
-                       end_at=min(day.end_at, span.end_at)), day.start_at
-
-
 def _bounded_collections(limit, collections):
     """Spend one record allowance across all the named collections."""
     all_count = sum(len(records) for records in collections.values())
@@ -291,10 +267,20 @@ def read_registry(engine, embeddings, context, clean, now):
                 return _tagged(view, _AVAILABILITY_FIELDS, tag)
             cap = _limit(args, budget)
             entries, free, unknown = {}, [], []
-            for window, open_ended_since in _capacity_windows(db, service, context, args):
+            windows = _windows(db, context, args)
+            zone = _configured_zone(db, context) if args.start_at is not None else None
+            if (args.start_at is not None and zone is None
+                    and service.has_preceding_open_event(args.start_at, context=context)):
+                raise ToolIssue("clarification", "timezone_required",
+                                "Set an IANA timezone or give the earlier open event an exact end time.")
+            for window in windows:
                 budget.remaining_timeout()
-                rows, open_, uncertain, _ = service.read_capacity(window, context=context, diagnostic_limit=0,
-                                                                  open_ended_since=open_ended_since)
+                try:
+                    rows, open_, uncertain, _ = service.read_capacity(window, context=context, diagnostic_limit=0,
+                                                                      exact_zone=zone)
+                except UnresolvedOpenEventEnd:
+                    raise ToolIssue("clarification", "open_event_end_required",
+                                    "Provide an exact end time for the open event in this range.") from None
                 for row in rows:
                     if len(entries) > cap:
                         break

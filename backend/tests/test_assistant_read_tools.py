@@ -334,6 +334,56 @@ class AssistantReadTests(unittest.TestCase):
         self.assertEqual(found["unknown"], [{"start_at": "2032-01-01T16:30:00Z", "end_at": "2032-01-01T17:00:00Z"}])
         self.assertEqual(found["free"], [{"start_at": "2032-01-01T17:00:00Z", "end_at": "2032-01-01T18:00:00Z"}])
 
+    def test_exact_capacity_open_event_stops_at_a_forward_date_jump(self):
+        self.zone("Pacific/Apia")
+        start = datetime.fromisoformat("2011-12-30T08:00:00Z")
+        with Session(self.engine) as db, db.begin():
+            db.add(Event(title="No end time", start_at=start))
+            db.add(Availability(state="free", start_at=start, end_at=start + timedelta(hours=4)))
+        result = self.turn("query", calls(("get_availability", {
+            "start_at": "2011-12-30T09:00:00Z", "end_at": "2011-12-30T11:00:00Z",
+        })), {"content": "Done"})
+        self.assertEqual(result["status"], "answer")
+        found = result["tools"][0]["result"]
+        self.assertEqual(found["unknown"], [{"start_at": "2011-12-30T09:00:00Z", "end_at": "2011-12-30T10:00:00Z"}])
+        self.assertEqual(found["free"], [{"start_at": "2011-12-30T10:00:00Z", "end_at": "2011-12-30T11:00:00Z"}])
+
+    def test_exact_capacity_remains_contiguous_through_calendar_date_transitions(self):
+        ranges = [
+            ("Pacific/Apia", "2011-12-30T09:00:00Z", "2011-12-30T11:00:00Z"),
+            ("America/St_Johns", "2009-11-01T02:30:10Z", "2009-11-01T02:32:00Z"),
+            ("UTC", "2032-01-01T23:00:00Z", "2032-01-02T01:00:00Z"),
+        ]
+        for zone, start, end in ranges:
+            with self.subTest(zone=zone):
+                self.zone(zone)
+                with Session(self.engine) as db, db.begin():
+                    db.add(Availability(state="free", start_at=datetime.fromisoformat(start),
+                                        end_at=datetime.fromisoformat(end)))
+                args = {"start_at": start, "end_at": end}
+                result = self.turn("query", calls(("get_availability", args)), {"content": "Done"},
+                                   limits=AgentLimits(tool_records=2))
+                self.assertEqual(result["status"], "answer")
+                found = result["tools"][0]["result"]
+                self.assertEqual(found["free"], [args])
+                self.assertEqual(found["unknown"], [])
+                self.assertEqual(len(found["entries"]), 1)
+                self.assertFalse(found["truncated"])
+
+    def test_exact_capacity_clarifies_only_when_a_disjoint_open_event_can_affect_it(self):
+        self.zone("America/St_Johns")
+        with Session(self.engine) as db, db.begin():
+            db.add(Event(title="No end time", start_at=datetime.fromisoformat("2009-11-01T02:30:10Z")))
+        result = self.turn("query", calls(("get_availability", {
+            "start_at": "2009-11-01T02:30:10Z", "end_at": "2009-11-01T02:32:00Z",
+        })), {"content": "Done"})
+        self.assertEqual(result["status"], "clarification")
+        self.assertEqual(result["clarification"]["code"], "open_event_end_required")
+        result = self.turn("query", calls(("get_availability", {
+            "start_at": "2009-11-03T03:00:00Z", "end_at": "2009-11-03T04:00:00Z",
+        })), {"content": "Done"})
+        self.assertEqual(result["status"], "answer")
+
     def test_exact_capacity_still_reads_known_free_without_a_zone_or_open_event(self):
         start = datetime(2032, 1, 2, 8, tzinfo=UTC)
         with Session(self.engine) as db, db.begin():
