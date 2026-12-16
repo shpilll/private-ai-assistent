@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from itertools import islice
 import json
 from zoneinfo import ZoneInfo
 
@@ -135,14 +136,16 @@ class PlanService:
         self._lock(shared=True)
         return self._view(self._revision(local_date, revision))
 
-    def conflicts(self, local_date: date, *, context: ExecutionContext) -> PlanConflicts:
+    def conflicts(self, local_date: date, *, context: ExecutionContext,
+                  diagnostic_limit: int | None = None) -> PlanConflicts:
         _owner(context)
         self._lock(shared=True)
         row = self._active(local_date)
         content = DraftContent.model_validate(row.content)
         captured = self._captured(row)
         try:
-            current = self._inputs(local_date, context, {item.task_id for item in content.items}, mode=captured.mode)
+            current = self._inputs(local_date, context, {item.task_id for item in content.items}, mode=captured.mode,
+                                   diagnostic_limit=diagnostic_limit)
         except HTTPException as error:
             if error.status_code not in (409, 422):
                 raise
@@ -151,23 +154,26 @@ class PlanService:
                            metadata={'detail': error.detail}),
             ))
 
-        diagnostics = list(current.calendar.diagnostics)
-        diagnostics.extend(self._dependency_changes(captured.dependencies, current.dependencies))
+        diagnostics = tuple(islice(self._conflict_diagnostics(current, captured, content), diagnostic_limit))
+        return PlanConflicts(plan_id=row.id, local_date=local_date, revision=row.revision, diagnostics=diagnostics)
+
+    def _conflict_diagnostics(self, current, captured, content):
+        yield from current.calendar.diagnostics
+        yield from self._dependency_changes(captured.dependencies, current.dependencies)
         for item in content.items:
             task = current.tasks.get(item.task_id)
             if task is None:
-                diagnostics.append(Diagnostic(code='task_missing', message='A planned task was deleted',
-                                              metadata={'task_id': item.task_id}))
+                yield Diagnostic(code='task_missing', message='A planned task was deleted',
+                                 metadata={'task_id': item.task_id})
             elif task.status != item.status:
-                diagnostics.append(Diagnostic(code='task_status_changed', message='A planned task changed status',
-                                              metadata={'task_id': item.task_id, 'current_status': task.status}))
+                yield Diagnostic(code='task_status_changed', message='A planned task changed status',
+                                 metadata={'task_id': item.task_id, 'current_status': task.status})
             if item.scheduled_start is not None and not any(
                 free.start_at <= item.scheduled_start and item.scheduled_end <= free.end_at
                 for free in current.calendar.free
             ):
-                diagnostics.append(Diagnostic(code='slot_no_longer_free', message='A planned slot is no longer known free',
-                                              metadata={'task_id': item.task_id}))
-        return PlanConflicts(plan_id=row.id, local_date=local_date, revision=row.revision, diagnostics=diagnostics)
+                yield Diagnostic(code='slot_no_longer_free', message='A planned slot is no longer known free',
+                                 metadata={'task_id': item.task_id})
 
     def close(self, local_date: date, revision: int, *, context: ExecutionContext,
               if_match: str | None) -> tuple[PlanView, str]:
@@ -271,8 +277,8 @@ class PlanService:
         ).model_dump(mode='json')
 
     def _inputs(self, local_date: date, context: ExecutionContext, selected: set[int], *,
-                mode: DraftMode) -> _PlanInputs:
-        calendar = self.schedule.calendar_day(local_date, context=context)
+                mode: DraftMode, diagnostic_limit: int | None = None) -> _PlanInputs:
+        calendar = self.schedule.calendar_day(local_date, context=context, diagnostic_limit=diagnostic_limit)
         zone = ZoneInfo(calendar.timezone)
         history = (select(TaskStatusHistory.task_id, func.max(TaskStatusHistory.changed_at).label('completed_at'))
                    .where(TaskStatusHistory.to_status == 'done').group_by(TaskStatusHistory.task_id).subquery())

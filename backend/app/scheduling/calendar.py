@@ -88,7 +88,7 @@ def capacity_for_day(
             if diagnostic_limit is None or len(diagnostics) < diagnostic_limit:
                 diagnostics.append(Diagnostic(
                     code='open_ended_event', message='The rest of the start day has uncertain capacity',
-                    metadata={'event_id': row.id, **interval_json(row.start_at, window.end_at)},
+                    metadata={'event_id': row.id, **interval_json(max(row.start_at, window.start_at), window.end_at)},
                 ))
             continue
         mark('busy', row.start_at, row.end_at)

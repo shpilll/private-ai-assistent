@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 import json
+from time import monotonic
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -26,6 +27,8 @@ from app.rag.providers import ProviderError
 from app.rag.service import index_source
 from app.scheduling.calendar import day_window
 from app.scheduling.models import Availability, Event, SchedulingSettings
+from app.scheduling.schemas import Diagnostic
+from app.scheduling.service import ScheduleService
 
 
 READS = {
@@ -95,11 +98,11 @@ class AssistantReadTests(unittest.TestCase):
             conn.execute(DropSchema(self.schema, cascade=True, if_exists=True))
         self.engine.dispose()
 
-    def turn(self, mode, *steps, stream=False, limits=None, prompt="Synthetic request", history=()):
+    def turn(self, mode, *steps, stream=False, limits=None, prompt="Synthetic request", history=(), clock=monotonic):
         self.provider = ScriptedProvider(self.engine, steps)
         self.events = list(assistant_events(
             prompt, self.provider, self.engine, self.provider, history, mode=mode, context=self.context,
-            stream=stream, limits=limits, now=lambda: self.now,
+            stream=stream, limits=limits, now=lambda: self.now, clock=clock,
         ))
         self.assertEqual(self.events[-1][0], "result")
         return self.events[-1][1]
@@ -300,6 +303,88 @@ class AssistantReadTests(unittest.TestCase):
         self.assertNotIn(secret, str(self.provider.requests))
         self.assertNotIn(secret, str(self.provider.embedded))
         self.assertNotIn(secret, str(result))
+
+    def test_redaction_does_not_recreate_credentials_on_replacement_boundaries(self):
+        secret, echo = "alpha[", "alphaalpha["
+        store = IndexStore(self.engine)
+        with Session(self.engine) as db, db.begin():
+            db.add(Note(title="Synthetic evidence", body=echo))
+        provider = ScriptedProvider(self.engine)
+        index_source(store, store.candidate("notes", index_profile(provider)), provider)
+        with patch.dict("os.environ", {"LIFEOS_OWNER_TOKEN": secret}):
+            result = self.turn("query", calls(("search_knowledge", {"question": echo})), {"content": "Answer"},
+                               prompt=echo, history=[{"role": "user", "content": echo}])
+        self.assertEqual(result["status"], "answer")
+        hit, = result["tools"][0]["result"]
+        self.assertEqual(hit["url"], "/api/notes/1")
+        self.assertNotIn(secret, str(self.provider.requests))
+        self.assertNotIn(secret, str(self.provider.embedded))
+        self.assertNotIn(secret, str(hit))
+
+    def test_exact_capacity_keeps_open_event_until_its_local_day_ends(self):
+        self.zone()
+        start = datetime(2032, 1, 1, 16, tzinfo=UTC)
+        with Session(self.engine) as db, db.begin():
+            db.add(Event(title="No end time", start_at=start))
+            db.add(Availability(state="free", start_at=start, end_at=start + timedelta(hours=4)))
+        result = self.turn("query", calls(("get_availability", {
+            "start_at": "2032-01-01T16:30:00Z", "end_at": "2032-01-01T18:00:00Z",
+        })), {"content": "Done"})
+        found = result["tools"][0]["result"]
+        self.assertEqual(found["unknown"], [{"start_at": "2032-01-01T16:30:00Z", "end_at": "2032-01-01T17:00:00Z"}])
+        self.assertEqual(found["free"], [{"start_at": "2032-01-01T17:00:00Z", "end_at": "2032-01-01T18:00:00Z"}])
+
+    def test_exact_capacity_still_reads_known_free_without_a_zone_or_open_event(self):
+        start = datetime(2032, 1, 2, 8, tzinfo=UTC)
+        with Session(self.engine) as db, db.begin():
+            db.add(Event(title="Cancelled open event", start_at=start, status="cancelled"))
+            db.add(Availability(state="free", start_at=start, end_at=start + timedelta(hours=4)))
+        args = {"start_at": "2032-01-02T09:00:00Z", "end_at": "2032-01-02T10:00:00Z"}
+        result = self.turn("query", calls(("get_availability", args)), {"content": "Done"})
+        self.assertEqual(result["tools"][0]["result"]["free"], [args])
+        with Session(self.engine) as db, db.begin():
+            db.add(Event(title="Unresolved open event", start_at=start))
+        result = self.turn("query", calls(("get_availability", args)), {"content": "Done"})
+        self.assertEqual(result["status"], "clarification")
+        self.assertEqual(result["clarification"]["code"], "timezone_required")
+
+    def test_active_plan_conflict_diagnostics_are_capped_during_construction(self):
+        self.zone("UTC")
+        start = datetime(2032, 1, 2, 10, tzinfo=UTC)
+        with Session(self.engine) as db, db.begin():
+            plan, _ = PlanService(db).generate_draft(self.day, context=self.context, now=self.now)
+            row = db.get(DailyPlan, plan.id)
+            row.status, row.approved_at = "active", self.now
+            db.add_all(Event(title=f"Meeting {i}", start_at=start, end_at=start + timedelta(hours=1))
+                       for i in range(12))
+        with patch("app.scheduling.calendar.Diagnostic", wraps=Diagnostic) as construct:
+            result = self.turn("query", calls(("detect_schedule_conflicts", {"local_date": self.day.isoformat()})),
+                               {"content": "Done"}, limits=AgentLimits(tool_records=1))
+        found = result["tools"][0]["result"]
+        self.assertEqual(found["source"], "active_plan")
+        self.assertTrue(found["truncated"])
+        self.assertEqual(len(found["diagnostics"]), 1)
+        self.assertEqual(construct.call_count, 2)
+        with Session(self.engine) as db:
+            legacy = PlanService(db).conflicts(self.day, context=self.context)
+        self.assertEqual(sum(item.code == "overlapping_events" for item in legacy.diagnostics), 66)
+
+    def test_settings_setup_uses_the_same_turn_deadline_before_the_first_provider_call(self):
+        elapsed = 0.0
+        read_settings = ScheduleService.get_settings
+
+        def delayed_settings(service, *, context):
+            nonlocal elapsed
+            settings = read_settings(service, context=context)
+            elapsed += 1.1
+            return settings
+
+        with patch.object(ScheduleService, "get_settings", delayed_settings):
+            result = self.turn("query", {"content": "Too late"}, limits=AgentLimits(timeout_seconds=1.0),
+                               clock=lambda: elapsed)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"]["code"], "timeout")
+        self.assertEqual(self.provider.requests, [])
 
     def test_calendar_composite_is_bounded_and_excludes_description(self):
         self.zone("UTC")

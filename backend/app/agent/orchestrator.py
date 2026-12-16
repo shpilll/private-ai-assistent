@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.agent.preview import preview_tool
 from app.agent.read_tools import read_registry
 from app.agent.service import PREPARE, agent_events
+from app.agent.tools import ToolIssue
 from app.policy import ExecutionContext, Origin
 from app.scheduling.service import ScheduleService
 from app.security import OWNER_TOKEN_ENV
@@ -54,7 +55,9 @@ def _redactor():
         if pattern is None:
             return value
         if isinstance(value, str):
-            return pattern.sub(mask, value)
+            redacted = pattern.sub(mask, value)
+            # A replacement can form a new credential where it meets adjacent text.
+            return mask if pattern.search(redacted) else redacted
         if isinstance(value, (tuple, list)):
             return [clean(item, keys=keys) for item in value]
         if isinstance(value, dict):
@@ -75,9 +78,11 @@ def assistant_events(prompt, caller, engine, embeddings, history=(), *, mode, co
     if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
         raise ValueError("An authenticated owner context is required for an advanced turn")
     clean = _redactor()
-    system = _SYSTEM + _MODE_INSTRUCTIONS[mode]
-    tools = {}
-    if mode != AssistantMode.CONVERSATION:
+
+    def setup():
+        system = _SYSTEM + _MODE_INSTRUCTIONS[mode]
+        if mode == AssistantMode.CONVERSATION:
+            return {}, system
         instant = now()
         if instant.utcoffset() is None:
             raise ValueError("The assistant clock must return an aware datetime")
@@ -85,17 +90,17 @@ def assistant_events(prompt, caller, engine, embeddings, history=(), *, mode, co
             with Session(engine) as db:
                 settings, _ = ScheduleService(db).get_settings(context=context)
         except SQLAlchemyError:
-            yield "result", {"status": "error", "error": {"code": "read_unavailable",
-                             "message": "The assistant could not read scheduling settings."}, "tools": []}
-            return
+            raise ToolIssue("error", "read_unavailable", "The assistant could not read scheduling settings.") from None
         if settings.timezone is None:
             system += " The owner timezone is unset. Ask for exact dates and aware times in place of relative times."
         else:
             today = instant.astimezone(ZoneInfo(settings.timezone)).date()
             system += f" The owner's current local date is {today.isoformat()} in {settings.timezone}."
         tools = read_registry(engine, embeddings, context, clean, instant)
-    if mode in (AssistantMode.AUTO, AssistantMode.COMMAND):
-        system += _PREVIEW
-        tools[PREPARE] = preview_tool(engine, context, instant)
-    yield from agent_events(prompt, caller, tools, history, mode=mode, stream=stream, limits=limits,
-                            system=system, clock=clock, clean=clean)
+        if mode in (AssistantMode.AUTO, AssistantMode.COMMAND):
+            system += _PREVIEW
+            tools[PREPARE] = preview_tool(engine, context, instant)
+        return tools, system
+
+    yield from agent_events(prompt, caller, {}, history, mode=mode, stream=stream, limits=limits,
+                            clock=clock, clean=clean, setup=setup)

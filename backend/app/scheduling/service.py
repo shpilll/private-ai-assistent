@@ -1,7 +1,7 @@
 """Owner-only calendar writes and transaction-neutral calendar reads."""
 
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -168,10 +168,13 @@ class ScheduleService:
             _confirm(row, if_match)
             _change(row, {'status': 'cancelled'})
 
-    def _event_rows(self, start_at, end_at, *, scheduled_only: bool = False, limit: int | None = None) -> list[Event]:
+    def _event_rows(self, start_at, end_at, *, scheduled_only: bool = False, limit: int | None = None,
+                    open_ended_since: datetime | None = None) -> list[Event]:
+        if open_ended_since is None:
+            open_ended_since = start_at
         items = select(Event).where(
             Event.start_at < end_at,
-            or_(Event.end_at > start_at, and_(Event.end_at.is_(None), Event.start_at >= start_at)),
+            or_(Event.end_at > start_at, and_(Event.end_at.is_(None), Event.start_at >= open_ended_since)),
         )
         if scheduled_only:
             items = items.where(Event.status == 'scheduled')
@@ -316,12 +319,20 @@ class ScheduleService:
         rows = self._event_rows(window.start_at, window.end_at, limit=limit)
         return [(EventView.model_validate(row), resource_etag(row)) for row in rows]
 
-    def read_capacity(self, window: Interval, *, context: ExecutionContext, diagnostic_limit: int):
+    def has_preceding_open_event(self, start_at: datetime, *, context: ExecutionContext) -> bool:
+        """Check whether an unresolved scheduled event started before the requested interval."""
+        _owner(context)
+        query = select(Event.id).where(Event.status == 'scheduled', Event.end_at.is_(None), Event.start_at < start_at)
+        return bool(self.session.scalar(select(query.exists())))
+
+    def read_capacity(self, window: Interval, *, context: ExecutionContext, diagnostic_limit: int,
+                      open_ended_since: datetime | None = None):
         """Calculate capacity using the complete geometry inside the requested window."""
         _owner(context)
         acquire_core_lock(self.session, shared=True)
         events = [EventView.model_validate(row) for row in
-                  self._event_rows(window.start_at, window.end_at, scheduled_only=True)]
+                  self._event_rows(window.start_at, window.end_at, scheduled_only=True,
+                                   open_ended_since=open_ended_since)]
         rows = self._availability_rows(window.start_at, window.end_at)
         availability = [AvailabilityView.model_validate(row) for row in rows]
         free, unknown, diagnostics = capacity_for_day(window, events, availability, diagnostic_limit=diagnostic_limit)
@@ -333,10 +344,12 @@ class ScheduleService:
         return [AvailabilityView.model_validate(row) for row in
                 self._availability_rows(windows[0].start_at, windows[-1].end_at)]
 
-    def calendar_day(self, local_date: date, *, context: ExecutionContext) -> CalendarDay:
-        return self.calendar_days(local_date, local_date, context=context)[0]
+    def calendar_day(self, local_date: date, *, context: ExecutionContext,
+                     diagnostic_limit: int | None = None) -> CalendarDay:
+        return self.calendar_days(local_date, local_date, context=context, diagnostic_limit=diagnostic_limit)[0]
 
-    def calendar_days(self, start: date, end: date, *, context: ExecutionContext) -> list[CalendarDay]:
+    def calendar_days(self, start: date, end: date, *, context: ExecutionContext,
+                      diagnostic_limit: int | None = None) -> list[CalendarDay]:
         _owner(context)
         days, windows, settings, zone = self._range(start, end)
         settings_view = SettingsView.model_validate(settings)
@@ -350,7 +363,8 @@ class ScheduleService:
                 row.end_at > window.start_at if row.end_at is not None else row.start_at >= window.start_at
             )]
             day_availability = [row for row in availability if row.start_at < window.end_at and row.end_at > window.start_at]
-            free, unknown, diagnostics = capacity_for_day(window, day_events, day_availability)
+            free, unknown, diagnostics = capacity_for_day(window, day_events, day_availability,
+                                                          diagnostic_limit=diagnostic_limit)
             calendars.append(CalendarDay(
                 local_date=day, timezone=zone.key, window=window, free=free, unknown=unknown,
                 events=day_events, availability=day_availability, diagnostics=diagnostics, settings=settings_view,

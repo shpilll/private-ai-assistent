@@ -231,16 +231,13 @@ def _clean_assistant(reply, clean):
 
 
 def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, clock=monotonic, system=SYSTEM,
-                 mode=None, clean=None):
+                 mode=None, clean=None, setup=None):
     """Produce legacy events or typed results for a trusted advanced-mode caller."""
     limits = limits if limits is not None else AgentLimits.from_env()
     budget = TurnBudget(limits, clock)
     advanced = mode is not None
-    if advanced:
-        if mode not in ("auto", "conversation", "query", "command") or clean is None:
-            raise ValueError("Invalid advanced assistant configuration")
-        tools = {name: tool for name, tool in tools.items()
-                 if mode != "conversation" and (mode != "query" or name != PREPARE)}
+    if advanced and (mode not in ("auto", "conversation", "query", "command") or clean is None):
+        raise ValueError("Invalid advanced assistant configuration")
     outcome = "cancelled"
     events = []
     retrieved = False
@@ -251,6 +248,13 @@ def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, c
         if any(not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
                or not isinstance(message.get("content"), str) for message in history):
             raise ProviderError("Invalid agent history", code="invalid_history")
+        if setup is not None:
+            budget.remaining_timeout()
+            tools, system = setup()
+            budget.remaining_timeout()
+        if advanced:
+            tools = {name: tool for name, tool in tools.items()
+                     if mode != "conversation" and (mode != "query" or name != PREPARE)}
         messages = [{"role": "system", "content": system}, *(
             {"role": m["role"], "content": m["content"]} for m in history
         ), {"role": "user", "content": prompt}]
