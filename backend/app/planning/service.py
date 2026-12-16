@@ -94,6 +94,20 @@ class PlanService:
         """Flush one checked full replacement in the caller's transaction."""
         _owner(context)
         self._lock()
+        row, base = self._checked_draft(local_date, revision, if_match, plan_id)
+        self._set_draft_content(row, context, base, data, now)
+        row.version += 1
+        self.session.flush()
+        return self._view(row)
+
+    def check_draft_replacement(self, local_date: date, revision: int, *, context: ExecutionContext,
+                                if_match: str, plan_id: int) -> None:
+        """Check the exact reviewed draft and the active baseline captured with it."""
+        _owner(context)
+        self._lock(shared=True)
+        self._checked_draft(local_date, revision, if_match, plan_id)
+
+    def _checked_draft(self, local_date, revision, if_match, plan_id):
         row = self._revision(local_date, revision)
         if plan_id is not None and row.id != plan_id:
             raise RecordMissing()
@@ -101,10 +115,7 @@ class PlanService:
         self._require_draft(row)
         base = self._base(local_date)
         self._require_base(self._captured(row).active_base, base)
-        self._set_draft_content(row, context, base, data, now)
-        row.version += 1
-        self.session.flush()
-        return self._view(row)
+        return row, base
 
     def get_active(self, local_date: date, *, context: ExecutionContext) -> tuple[PlanView, str]:
         _owner(context)

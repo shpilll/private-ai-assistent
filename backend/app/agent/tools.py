@@ -56,6 +56,15 @@ class Tool:
                 "parameters": self.arguments.model_json_schema()}}
 
 
+class ToolIssue(Exception):
+    """A fixed, safe status emitted by the backend while resolving a model call."""
+
+    def __init__(self, status, code, message, **details):
+        super().__init__(code)
+        self.status = status
+        self.data = {"code": code, "message": message, **details}
+
+
 def registry(engine: Engine, embeddings: Embeddings):
     index = IndexStore(engine)
 

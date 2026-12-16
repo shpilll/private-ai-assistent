@@ -63,7 +63,8 @@ def interval_json(start: datetime, end: datetime) -> dict:
 
 
 def capacity_for_day(
-    window: Interval, events: list[EventView], availability: list[AvailabilityView],
+    window: Interval, events: list[EventView], availability: list[AvailabilityView], *,
+    diagnostic_limit: int | None = None,
 ) -> tuple[list[Interval], list[Interval], list[Diagnostic]]:
     """Sweep the clipped half-open intervals in UTC with busy taking precedence."""
     changes: dict[datetime, Counter] = defaultdict(Counter)
@@ -84,21 +85,24 @@ def capacity_for_day(
     for row in events:
         if row.end_at is None:
             mark('unknown', row.start_at, window.end_at)
-            diagnostics.append(Diagnostic(
-                code='open_ended_event', message='The rest of the start day has uncertain capacity',
-                metadata={'event_id': row.id, **interval_json(row.start_at, window.end_at)},
-            ))
+            if diagnostic_limit is None or len(diagnostics) < diagnostic_limit:
+                diagnostics.append(Diagnostic(
+                    code='open_ended_event', message='The rest of the start day has uncertain capacity',
+                    metadata={'event_id': row.id, **interval_json(row.start_at, window.end_at)},
+                ))
             continue
         mark('busy', row.start_at, row.end_at)
-        fixed = [previous for previous in fixed if previous.end_at > row.start_at]
-        for previous in fixed:
-            diagnostics.append(Diagnostic(
-                code='overlapping_events', message='Two scheduled events overlap',
-                metadata={'event_ids': [previous.id, row.id], **interval_json(
-                    max(row.start_at, window.start_at), min(previous.end_at, row.end_at, window.end_at),
-                )},
-            ))
-        fixed.append(row)
+        if diagnostic_limit is None or len(diagnostics) < diagnostic_limit:
+            fixed = [previous for previous in fixed if previous.end_at > row.start_at]
+            remaining = None if diagnostic_limit is None else diagnostic_limit - len(diagnostics)
+            for previous in fixed[:remaining]:
+                diagnostics.append(Diagnostic(
+                    code='overlapping_events', message='Two scheduled events overlap',
+                    metadata={'event_ids': [previous.id, row.id], **interval_json(
+                        max(row.start_at, window.start_at), min(previous.end_at, row.end_at, window.end_at),
+                    )},
+                ))
+            fixed.append(row)
 
     free: list[Interval] = []
     unknown: list[Interval] = []

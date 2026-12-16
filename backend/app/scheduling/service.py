@@ -125,6 +125,10 @@ class ScheduleService:
         self.session.flush()
         return EventView.model_validate(row), resource_etag(row)
 
+    def check_event_create(self, data: EventInput, *, context: ExecutionContext) -> None:
+        _owner(context)
+        self._validate_event(data.start_at, data.end_at, data.category_id)
+
     def get_event(self, record_id: int, *, context: ExecutionContext) -> tuple[EventView, str]:
         _owner(context)
         row = self._record(Event, record_id)
@@ -139,14 +143,23 @@ class ScheduleService:
                            if_match: str | None) -> tuple[EventView, str]:
         """Check and update an event in the caller's transaction."""
         self._lock_owner(context)
+        row, values = self._checked_event_changes(record_id, data, if_match)
+        _change(row, values)
+        self.session.flush()
+        return EventView.model_validate(row), resource_etag(row)
+
+    def check_event_update(self, record_id: int, data: EventPatch, *, context: ExecutionContext,
+                           if_match: str | None) -> None:
+        _owner(context)
+        self._checked_event_changes(record_id, data, if_match)
+
+    def _checked_event_changes(self, record_id, data, if_match):
         row = self._record(Event, record_id)
         _confirm(row, if_match)
         values = _patch_values(_EVENT_PATCH, data)
         self._validate_event(values.get('start_at', row.start_at), values.get('end_at', row.end_at),
                              values.get('category_id', row.category_id))
-        _change(row, values)
-        self.session.flush()
-        return EventView.model_validate(row), resource_etag(row)
+        return row, values
 
     def cancel_event(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> None:
         with self._write(context):
@@ -155,7 +168,7 @@ class ScheduleService:
             _confirm(row, if_match)
             _change(row, {'status': 'cancelled'})
 
-    def _event_rows(self, start_at, end_at, *, scheduled_only: bool = False) -> list[Event]:
+    def _event_rows(self, start_at, end_at, *, scheduled_only: bool = False, limit: int | None = None) -> list[Event]:
         items = select(Event).where(
             Event.start_at < end_at,
             or_(Event.end_at > start_at, and_(Event.end_at.is_(None), Event.start_at >= start_at)),
@@ -163,7 +176,7 @@ class ScheduleService:
         if scheduled_only:
             items = items.where(Event.status == 'scheduled')
         return list(self.session.scalars(
-            items.order_by(Event.start_at, Event.id).execution_options(populate_existing=True),
+            items.order_by(Event.start_at, Event.id).limit(limit).execution_options(populate_existing=True),
         ))
 
     def _availability_rows(self, start_at, end_at) -> list[Availability]:
@@ -199,6 +212,16 @@ class ScheduleService:
     def apply_availability_create(self, batch: AvailabilityBatch, *, context: ExecutionContext) -> list[AvailabilityView]:
         """Create the ordered availability entries in the caller's transaction."""
         self._lock_owner(context)
+        rows = self._availability_candidates(batch)
+        self.session.add_all(rows)
+        self.session.flush()
+        return [AvailabilityView.model_validate(row) for row in rows]
+
+    def check_availability_create(self, batch: AvailabilityBatch, *, context: ExecutionContext) -> None:
+        _owner(context)
+        self._availability_candidates(batch)
+
+    def _availability_candidates(self, batch):
         zone = None
         rows = []
         for entry in batch.entries:
@@ -212,9 +235,7 @@ class ScheduleService:
                 row = Availability(state=entry.state, start_at=entry.start_at, end_at=entry.end_at)
             rows.append(row)
         self._assert_compatible(rows)
-        self.session.add_all(rows)
-        self.session.flush()
-        return [AvailabilityView.model_validate(row) for row in rows]
+        return rows
 
     def get_availability(self, record_id: int, *, context: ExecutionContext) -> tuple[AvailabilityView, str]:
         _owner(context)
@@ -247,6 +268,17 @@ class ScheduleService:
                                   if_match: str | None) -> tuple[AvailabilityView, str]:
         """Check and update an availability entry in the caller's transaction."""
         self._lock_owner(context)
+        row, values = self._checked_availability_changes(record_id, data, if_match)
+        _change(row, values)
+        self.session.flush()
+        return AvailabilityView.model_validate(row), resource_etag(row)
+
+    def check_availability_update(self, record_id: int, data: AvailabilityPatch, *, context: ExecutionContext,
+                                  if_match: str | None) -> None:
+        _owner(context)
+        self._checked_availability_changes(record_id, data, if_match)
+
+    def _checked_availability_changes(self, record_id, data, if_match):
         row = self._record(Availability, record_id)
         _confirm(row, if_match)
         values = self._availability_changes(row, _patch_values(_AVAILABILITY_PATCH, data))
@@ -254,9 +286,7 @@ class ScheduleService:
         _positive_interval(start_at, end_at)
         self._assert_compatible([Availability(state=values['state'], start_at=start_at, end_at=end_at)],
                                 replacing_id=row.id)
-        _change(row, values)
-        self.session.flush()
-        return AvailabilityView.model_validate(row), resource_etag(row)
+        return row, values
 
     def delete_availability(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> None:
         with self._write(context):
@@ -279,6 +309,23 @@ class ScheduleService:
         _owner(context)
         _, windows, _, _ = self._range(start, end)
         return [EventView.model_validate(row) for row in self._event_rows(windows[0].start_at, windows[-1].end_at)]
+
+    def read_events(self, window: Interval, *, context: ExecutionContext, limit: int):
+        """Return a bounded ordered page of schedule records with their resource tags."""
+        _owner(context)
+        rows = self._event_rows(window.start_at, window.end_at, limit=limit)
+        return [(EventView.model_validate(row), resource_etag(row)) for row in rows]
+
+    def read_capacity(self, window: Interval, *, context: ExecutionContext, diagnostic_limit: int):
+        """Calculate capacity using the complete geometry inside the requested window."""
+        _owner(context)
+        acquire_core_lock(self.session, shared=True)
+        events = [EventView.model_validate(row) for row in
+                  self._event_rows(window.start_at, window.end_at, scheduled_only=True)]
+        rows = self._availability_rows(window.start_at, window.end_at)
+        availability = [AvailabilityView.model_validate(row) for row in rows]
+        free, unknown, diagnostics = capacity_for_day(window, events, availability, diagnostic_limit=diagnostic_limit)
+        return rows, free, unknown, diagnostics
 
     def list_availability(self, start: date, end: date, *, context: ExecutionContext) -> list[AvailabilityView]:
         _owner(context)

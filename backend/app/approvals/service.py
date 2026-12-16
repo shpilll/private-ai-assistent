@@ -285,12 +285,15 @@ class ProposalService:
         receipt.proposal_digest = _proposal_digest(row, request_digest=receipt.digest)
         return row
 
-    def list(self, *, context: ExecutionContext, offset: int = 0, limit: int = 50) -> list[ProposalView]:
+    def list(self, *, context: ExecutionContext, offset: int = 0, limit: int = 50,
+             pending_at: datetime | None = None) -> list[ProposalView]:
         _require_owner(context)
         query = (select(Proposal).order_by(Proposal.created_at.desc(), Proposal.id.desc())
                  .offset(offset).limit(limit).execution_options(populate_existing=True))
+        if pending_at is not None:
+            query = query.where(Proposal.status == "pending", Proposal.expires_at > pending_at)
         rows = self.session.scalars(query).all()
-        now = datetime.now(timezone.utc)
+        now = pending_at if pending_at is not None else datetime.now(timezone.utc)
         return [_proposal_view(row, now) for row in rows]
 
     def get(self, proposal_id: UUID, *, context: ExecutionContext) -> ProposalView:
