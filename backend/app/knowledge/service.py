@@ -85,7 +85,11 @@ def acquire_core_lock(session: Session, *, shared: bool = False) -> None:
 def resource_etag(row):
     """Strong, resource-specific validator of all persisted representation fields."""
     values = {column.key: getattr(row, column.key) for column in inspect(type(row)).columns}
-    payload = json.dumps([row.__tablename__, values], sort_keys=True, default=str).encode()
+    return strong_etag(row.__tablename__, values)
+
+
+def strong_etag(resource: str, values: Mapping) -> str:
+    payload = json.dumps([resource, values], sort_keys=True, default=str).encode()
     return '"' + hashlib.sha256(payload).hexdigest() + '"'
 
 

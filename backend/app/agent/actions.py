@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from app.db.models import Goal, Project, Task
 from app.knowledge.schemas import GoalInput, LinkId, ProjectInput, ProjectPatch, TaskInput, TaskPatch
 from app.knowledge.service import CoreService, Operation
+from app.memory.schemas import MemoryChanges, MemoryData, NoteChanges, NoteData
+from app.memory.service import MemoryService
 from app.planning.schemas import DraftReplacement, RevisionNumber
 from app.planning.service import PlanService
 from app.policy import ExecutionContext, Origin
@@ -23,7 +25,7 @@ from app.scheduling.service import ScheduleService
 
 
 DIRECT_COMMAND_ORIGIN = Origin.OWNER_HTTP
-ObjectType = Literal['task', 'goal', 'project', 'event', 'availability', 'daily_plan']
+ObjectType = Literal['task', 'goal', 'project', 'event', 'availability', 'daily_plan', 'memory', 'note']
 ExactId = Annotated[LinkId, Field(strict=True)]
 ExactETag = Annotated[str, Field(min_length=66, max_length=66, pattern=r'^"[0-9a-f]{64}"$')]
 
@@ -163,9 +165,30 @@ class UpdateDraftPlan(_TargetedAction):
     data: DraftReplacement
 
 
+class SaveNote(_Action):
+    operation: Literal['save_note']
+    data: NoteData
+
+
+class UpdateNote(_TargetedAction):
+    operation: Literal['update_note']
+    data: FrozenPatch[NoteChanges]
+
+
+class SaveMemory(_Action):
+    operation: Literal['save_memory']
+    data: MemoryData
+
+
+class UpdateMemory(_TargetedAction):
+    operation: Literal['update_memory']
+    data: FrozenPatch[MemoryChanges]
+
+
 DirectAction = Annotated[
     CreateTask | UpdateTask | CompleteTask | CreateGoal | CreateProject | UpdateProject | CreateEvent | UpdateEvent
-    | SetAvailability | UpdateAvailability | GenerateDailyPlan | UpdateDraftPlan,
+    | SetAvailability | UpdateAvailability | GenerateDailyPlan | UpdateDraftPlan
+    | SaveNote | UpdateNote | SaveMemory | UpdateMemory,
     Field(discriminator='operation'),
 ]
 
@@ -230,6 +253,30 @@ def _update_draft_plan(session, action, context):
     return (ObjectResult(object_id=view.id, version=view.version, revision=view.revision),)
 
 
+def _save_note(session, action, context):
+    view = MemoryService(session).apply_note_save(action.data, context=context)
+    return (ObjectResult(object_id=view.id, version=view.version, revision=view.revision),)
+
+
+def _update_note(session, action, context):
+    view = MemoryService(session).apply_note_update(
+        action.target_id, action.data, context=context, if_match=action.if_match,
+    )
+    return (ObjectResult(object_id=view.id, version=view.version, revision=view.revision),)
+
+
+def _save_memory(session, action, context):
+    view = MemoryService(session).apply_save(action.data, context=context)
+    return (ObjectResult(object_id=view.id, version=view.version),)
+
+
+def _update_memory(session, action, context):
+    view = MemoryService(session).apply_update(
+        action.target_id, action.data, context=context, if_match=action.if_match,
+    )
+    return (ObjectResult(object_id=view.id, version=view.version),)
+
+
 @dataclass(frozen=True)
 class DirectActionSpec:
     schema: type[_Action]
@@ -251,4 +298,8 @@ DIRECT_ACTIONS = MappingProxyType({
     'update_availability': DirectActionSpec(UpdateAvailability, 'availability', _update_availability),
     'generate_daily_plan': DirectActionSpec(GenerateDailyPlan, 'daily_plan', _generate_daily_plan),
     'update_draft_plan': DirectActionSpec(UpdateDraftPlan, 'daily_plan', _update_draft_plan),
+    'save_note': DirectActionSpec(SaveNote, 'note', _save_note),
+    'update_note': DirectActionSpec(UpdateNote, 'note', _update_note),
+    'save_memory': DirectActionSpec(SaveMemory, 'memory', _save_memory),
+    'update_memory': DirectActionSpec(UpdateMemory, 'memory', _update_memory),
 })

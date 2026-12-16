@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.db import models
 from app.db.records import Records
 from app.knowledge import schemas
-from app.knowledge.service import CoreService, resource_etag
+from app.knowledge.service import CoreService, acquire_core_lock, resource_etag
 from app.policy import ExecutionContext
 from app.security import owner_execution
 
@@ -17,7 +17,9 @@ def session_for_request(request: Request):
 def crud_router(path, model, input_schema, output_schema, patch_schema):
     routes = APIRouter(prefix=f"/{path}", tags=[path])
 
-    def repository(session: Session = Depends(session_for_request)):
+    def repository(request: Request, session: Session = Depends(session_for_request)):
+        if model is models.Note and request.method in {"POST", "PATCH", "DELETE"}:
+            acquire_core_lock(session)
         return CoreService(session, model) if model in models.CORE_MODELS else Records(session, model)
 
     def single_if_match(request: Request, if_match: str | None = Header(None)) -> str | None:

@@ -221,6 +221,8 @@ class Note(Indexable, ClassifiedRecord):
 
     body: Mapped[str] = mapped_column(Text)
     project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"))
+    version: Mapped[int] = mapped_column(server_default="1")
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Document(Indexable, ClassifiedRecord):

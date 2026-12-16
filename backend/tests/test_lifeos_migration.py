@@ -92,6 +92,56 @@ class MigrationTests(unittest.TestCase):
                 else:
                     self.assertEqual(raised.exception.orig.diag.constraint_name, constraint)
 
+    def test_explicit_memory_migration_preserves_notes_documents_chunks_and_receipts(self):
+        command.upgrade(self.config, "0013_agent_commands")
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("""
+                INSERT INTO notes(title, body, revision, index_state, profile)
+                VALUES ('Historical note', 'Original note', 3, 'ready', 'fixture-profile');
+                INSERT INTO documents(title, body, revision, index_state, profile)
+                VALUES ('Historical document', 'Original document', 2, 'ready', 'fixture-profile');
+                INSERT INTO chunks(note_id, document_id, start, text, embedding) VALUES
+                    (1, NULL, 0, 'Original note', array_fill(0.25::real, ARRAY[1536])::vector),
+                    (NULL, 1, 0, 'Original document', array_fill(-0.25::real, ARRAY[1536])::vector);
+                INSERT INTO agent_command_receipts(request_id, digest, result)
+                VALUES (gen_random_uuid(), repeat('a', 64), '[{"operation":"save-old"}]')
+            """)
+            tables = ("notes", "documents", "chunks", "agent_command_receipts")
+            before = {table: conn.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t").scalars().all()
+                      for table in tables}
+        command.upgrade(self.config, "head")
+        self.assertIn("explicit_memory", inspect(self.engine).get_table_names())
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM explicit_memory").scalar_one(), 0)
+            for table, rows in before.items():
+                with self.subTest(table=table):
+                    record = "to_jsonb(t) - 'version' - 'updated_at'" if table == "notes" else "to_jsonb(t)"
+                    self.assertCountEqual(conn.exec_driver_sql(f"SELECT {record} FROM {table} t").scalars(), rows)
+            self.assertEqual(conn.exec_driver_sql("SELECT version, updated_at FROM notes").one(), (1, None))
+        with self.assertRaisesRegex(RuntimeError, "restore a verified pre-upgrade backup"):
+            command.downgrade(self.config, "0013_agent_commands")
+
+        from app.agent.commands import CommandRequest, CommandService
+        from app.memory.service import MemoryService
+
+        owner = _issue_owner_context()
+        request = CommandRequest.model_validate({
+            "request_id": uuid4(), "actions": [
+                {"operation": "save_memory", "data": {"kind": "note", "title": "New note", "body": "New body"}},
+            ],
+        })
+        with Session(self.engine) as session:
+            receipt = CommandService(session).execute(request, context=owner)
+            identifier = receipt.results[0].objects[0].object_id
+            saved, _ = MemoryService(session).get(identifier, context=owner)
+            self.assertEqual((saved.note_id, saved.body, saved.version), (2, "New body", 1))
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("DELETE FROM notes WHERE id = 2")
+            self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM explicit_memory").scalar_one(), 0)
+            self.assertEqual(conn.exec_driver_sql("SELECT body FROM notes").scalar_one(), "Original note")
+            self.assertEqual(conn.exec_driver_sql("SELECT count(*) FROM chunks").scalar_one(), 2)
+
+
     def test_owner_command_migration_preserves_existing_records_and_applies_real_commands(self):
         command.upgrade(self.config, "0012_plan_proposals")
         with self.engine.begin() as conn:
@@ -102,7 +152,7 @@ class MigrationTests(unittest.TestCase):
             """)
             before = conn.exec_driver_sql("SELECT * FROM workflow_receipts").all()
         self.assertFalse(inspect(self.engine).has_table("agent_command_receipts"))
-        command.upgrade(self.config, "head")
+        command.upgrade(self.config, "0013_agent_commands")
         self.assertTrue(inspect(self.engine).has_table("agent_command_receipts"))
         from app.agent.commands import CommandRequest, CommandService
 
@@ -188,13 +238,17 @@ class MigrationTests(unittest.TestCase):
                 "categories", "goals", "projects", "tasks", "task_status_history", "pending_deletions",
                 "notes", "documents", "chunks", "conversations", "chat_turns",
             )
-            snapshots = {table: conn.exec_driver_sql(f"SELECT * FROM {table} ORDER BY id").all() for table in tables}
+            snapshots = {}
+            for table in tables:
+                result = conn.exec_driver_sql(f"SELECT * FROM {table} ORDER BY id")
+                snapshots[table] = (list(result.keys()), result.all())
 
         command.upgrade(self.config, "head")
         with self.engine.connect() as conn:
-            for table, rows in snapshots.items():
+            for table, (columns, rows) in snapshots.items():
                 with self.subTest(table=table):
-                    self.assertEqual(conn.exec_driver_sql(f"SELECT * FROM {table} ORDER BY id").all(), rows)
+                    self.assertEqual(conn.exec_driver_sql(f"SELECT {','.join(columns)} FROM {table} ORDER BY id").all(),
+                                     rows)
             self.assertTrue(conn.exec_driver_sql("""
                 SELECT p.version = t.xmin::text FROM pending_deletions p JOIN tasks t ON t.id = p.task_id
             """).scalar_one())
@@ -380,7 +434,7 @@ class MigrationTests(unittest.TestCase):
         command.upgrade(self.config, "head")
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
-                             "0013_agent_commands")
+                             "0014_explicit_memory")
             self.assertIsNone(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one())
             self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
             self.assertTrue(conn.exec_driver_sql("""
@@ -407,6 +461,8 @@ class MigrationTests(unittest.TestCase):
             for table, rows in snapshots.items():
                 with self.subTest(table=table):
                     record = "to_jsonb(t) - 'result_plan_id'" if table == "proposals" else "to_jsonb(t)"
+                    if table == "notes":
+                        record += " - 'version' - 'updated_at'"
                     self.assertEqual(conn.exec_driver_sql(
                         f"SELECT {record} FROM {table} t ORDER BY id"
                     ).scalars().all(), rows)
