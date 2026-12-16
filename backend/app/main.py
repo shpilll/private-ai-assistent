@@ -8,6 +8,8 @@ from fastapi.staticfiles import StaticFiles
 from app.chat.routes import router as chat_router
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.agent.context import ContextStore
+from app.agent.limits import AgentLimits
 from app.db.database import make_engine, vector_installed
 from app.agent.routes import router as agent_router
 from app.approvals.routes import router as approvals_router
@@ -27,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.agent_limits = AgentLimits.from_env()
+    app.state.agent_context = ContextStore(limits=app.state.agent_limits)
     engine = make_engine()
     app.state.engine = engine
     try:

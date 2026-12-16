@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.agent.context import ContextSnapshot
 from app.agent.limits import AgentLimits, TurnBudget, bounded_json, context_limit, truncate_utf8
 from app.agent.tools import ToolIssue
 from app.db.records import InvalidReference, RecordMissing
@@ -230,6 +231,29 @@ def _clean_assistant(reply, clean):
     return cleaned
 
 
+def _insert_context(messages, definitions, snapshot, clean, budget):
+    """Keep the newest complete turns that fit this mode's first model request."""
+    allowance = budget.remaining_context_bytes
+    _, size = bounded_json({"messages": messages, "tools": definitions}, allowance, budget)
+    history = snapshot.messages
+    recent = []
+    for index in range(len(history) - 2, -1, -2):
+        pair = [
+            {"role": message["role"], "content": clean(message["content"])}
+            for message in history[index:index + 2]
+        ]
+        try:
+            # The pair's array brackets become separators in the request's message array.
+            _, pair_size = bounded_json(pair, allowance - size + 1, budget)
+        except ProviderError as exc:
+            if exc.code != "context_limit":
+                raise
+            break
+        size += pair_size - 1
+        recent.append(pair)
+    messages[1:1] = [message for pair in reversed(recent) for message in pair]
+
+
 def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, clock=monotonic, system=SYSTEM,
                  mode=None, clean=None, setup=None):
     """Produce legacy events or typed results for a trusted advanced-mode caller."""
@@ -244,6 +268,9 @@ def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, c
     try:
         if not isinstance(prompt, str) or len(prompt) > limits.message_chars:
             raise ProviderError("User message limit reached", code="message_limit")
+        snapshot = history if advanced and isinstance(history, ContextSnapshot) else None
+        if snapshot is not None:
+            history = ()
         bounded_json(history, limits.context_bytes, budget)
         if any(not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
                or not isinstance(message.get("content"), str) for message in history):
@@ -261,6 +288,8 @@ def agent_events(prompt, caller, tools, history, *, stream=False, limits=None, c
         if advanced:
             messages = [{**message, "content": clean(message["content"])} for message in messages]
         definitions = [tool.schema(name) for name, tool in tools.items()]
+        if snapshot is not None:
+            _insert_context(messages, definitions, snapshot, clean, budget)
         _, request_size = bounded_json({"messages": messages, "tools": definitions}, limits.context_bytes, budget)
         budget.add_context(request_size)
         retries = 0

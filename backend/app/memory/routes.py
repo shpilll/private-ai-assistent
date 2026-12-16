@@ -4,8 +4,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.agent.actions import SaveMemory, SaveNote, UpdateMemory, UpdateNote
-from app.agent.commands import CommandReceipt, CommandRequest, CommandService
 from app.knowledge.routes import session_for_request
 from app.knowledge.schemas import LinkId
 from app.memory.schemas import MemoryKind, MemorySummary, MemoryView, NoteVersionView
@@ -15,14 +13,6 @@ from app.security import owner_execution
 
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
-
-
-@router.post("/commands", response_model=CommandReceipt, response_model_exclude_none=True)
-def commands(request: CommandRequest, db: Session = Depends(session_for_request),
-             context: ExecutionContext = Depends(owner_execution)):
-    if any(not isinstance(action, (SaveMemory, UpdateMemory, SaveNote, UpdateNote)) for action in request.actions):
-        raise HTTPException(422, "Use memory or Note actions on this route")
-    return CommandService(db).execute(request, context=context)
 
 
 @router.get("", response_model=list[MemorySummary])

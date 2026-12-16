@@ -55,7 +55,7 @@ class ExplicitMemoryTests(unittest.TestCase):
             conn.execute(DropSchema(self.schema, cascade=True))
 
     def command(self, *actions, request_id=None, status=200):
-        response = self.client.post("/api/memory/commands", json={
+        response = self.client.post("/api/agent/commands", json={
             "request_id": str(request_id or uuid4()), "actions": actions,
         })
         self.assertEqual(response.status_code, status, response.text)
@@ -75,7 +75,7 @@ class ExplicitMemoryTests(unittest.TestCase):
         self.addCleanup(anonymous.close)
         self.assertEqual(anonymous.get("/api/memory").status_code, 401)
         self.assertEqual(anonymous.delete("/api/memory/1").status_code, 401)
-        self.assertEqual(anonymous.post("/api/memory/commands", json={}).status_code, 401)
+        self.assertEqual(anonymous.post("/api/agent/commands", json={}).status_code, 401)
         self.save(FACT)
         self.save(NOTE)
         response = self.client.get("/api/memory", params={"kind": "note", "limit": 1})
