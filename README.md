@@ -170,4 +170,4 @@ The liveness endpoint at `GET /health/live` checks that the API can handle reque
 | [backend/tests](backend/tests) | HTTP integration tests, database tests, and provider adapter tests |
 | [frontend/src](frontend/src) | React chat and knowledge base UI |
 
-See the [LifeOS roadmap](docs/ROADMAP.md) for the next planned phase.
+See the [LifeOS roadmap](docs/ROADMAP.md) for the next planned phase and [AGENTS.md](AGENTS.md) for the development workflow on `dev`.
