@@ -172,18 +172,29 @@ class Phase4OrchestratorTests(unittest.TestCase):
         self.assertEqual([self.count(model) for model in (Task, ChatTurn, Note, OperationAudit)], [0] * 4)
 
     def test_context_drops_whole_pairs_by_encoded_request_size(self):
-        self.set_context(AgentLimits(context_bytes=1040))
+        self.set_context(AgentLimits(context_bytes=1120))
         chat = self.chat()
         old = '"' * 125
         provider = self.provider({"content": "first"}, {"content": "second"}, {"content": "third"})
         self.assertEqual(self.send(chat, old)[-1]["type"], "answer")
         self.assertEqual(self.send(chat, "short")[-1]["type"], "answer")
+        self.assertEqual([message["content"] for message in provider.requests[1][0][1:-1]], [old, "first"])
         self.assertEqual(self.send(chat, "new" * 75)[-1]["type"], "answer")
         messages, tools = provider.requests[-1]
         self.assertEqual(messages[1:-1], [{"role": "user", "content": "short"},
                                           {"role": "assistant", "content": "second"}])
         payload = json.dumps({"messages": messages, "tools": tools}, ensure_ascii=False, separators=(",", ":"))
-        self.assertLessEqual(len(payload.encode()), 1040)
+        self.assertLessEqual(len(payload.encode()), 1120)
+
+    def test_exact_fit_history_cannot_consume_the_reply_budget(self):
+        self.set_context(AgentLimits(context_bytes=968))
+        cached, fresh = self.chat(), self.chat()
+        provider = self.provider({"content": "first"}, {"content": "second"}, {"content": "second"})
+        self.assertEqual(self.send(cached, '"' * 125)[-1]["type"], "answer")
+        self.assertEqual(self.send(fresh, "short")[-1]["type"], "answer")
+        events = self.send(cached, "short")
+        self.assertEqual(events[-1]["type"], "answer", events)
+        self.assertEqual(provider.requests[2], provider.requests[1])
 
     def test_context_clear_preserves_legacy_replay_and_archived_history(self):
         chat = self.chat()

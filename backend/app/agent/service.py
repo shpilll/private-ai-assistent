@@ -28,6 +28,8 @@ _ERROR_CODES = frozenset({
     "call_limit", "tool_limit", "context_limit", "message_limit", "invalid_history",
 })
 _INTERVAL_FIELDS = {"start_date", "end_date", "start_at", "end_at", "local_date", "due_on"}
+_MIN_CONTEXT_REPLY_BYTES = 128
+_MAX_CONTEXT_REPLY_BYTES = 8_192
 
 
 def run_agent(prompt: str, caller: ToolCaller, tools: dict, **options):
@@ -232,9 +234,14 @@ def _clean_assistant(reply, clean):
 
 
 def _insert_context(messages, definitions, snapshot, clean, budget):
-    """Keep the newest complete turns that fit this mode's first model request."""
+    """Keep the newest complete turns while leaving budget for the reply."""
     allowance = budget.remaining_context_bytes
     _, size = bounded_json({"messages": messages, "tools": definitions}, allowance, budget)
+    remaining = allowance - size
+    reply_room = min(_MAX_CONTEXT_REPLY_BYTES, max(_MIN_CONTEXT_REPLY_BYTES, remaining // 4))
+    history_room = remaining - reply_room
+    if history_room <= 0:
+        return
     history = snapshot.messages
     recent = []
     for index in range(len(history) - 2, -1, -2):
@@ -243,13 +250,13 @@ def _insert_context(messages, definitions, snapshot, clean, budget):
             for message in history[index:index + 2]
         ]
         try:
-            # The pair's array brackets become separators in the request's message array.
-            _, pair_size = bounded_json(pair, allowance - size + 1, budget)
+            # Adding the pair replaces its two brackets with one extra separator.
+            _, pair_size = bounded_json(pair, history_room + 1, budget)
         except ProviderError as exc:
             if exc.code != "context_limit":
                 raise
             break
-        size += pair_size - 1
+        history_room -= pair_size - 1
         recent.append(pair)
     messages[1:1] = [message for pair in reversed(recent) for message in pair]
 
