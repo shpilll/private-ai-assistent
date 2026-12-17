@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Response
 
+from app.activity.analytics import LearningProgress, learning_progress
 from app.activity.routes import Database, IfMatch, Owner
 from app.knowledge.schemas import LinkId
 from app.knowledge.service import resource_etag
@@ -34,6 +35,12 @@ def _write(session):
 def _view(row, response, model):
     response.headers['ETag'] = resource_etag(row)
     return model.model_validate(row)
+
+
+@router.get('/progress')
+def get_learning_progress(context: Owner, session: Database, roadmap_id: LinkId | None = None,
+                          topic_id: LinkId | None = None) -> LearningProgress:
+    return learning_progress(session, roadmap_id=roadmap_id, topic_id=topic_id)
 
 
 @router.get('/roadmaps')

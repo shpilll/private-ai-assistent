@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
+from app.activity.analytics import ActivitySummary, activity_summary
 from app.activity.schemas import (
     ActivityInput, ActivityPatch, ActivityView, CompletionActivityInput, CompletionActivityView, TimerStart,
 )
@@ -14,6 +15,7 @@ from app.knowledge.routes import session_for_request
 from app.knowledge.schemas import LinkId, TaskView
 from app.knowledge.service import resource_etag
 from app.policy import ExecutionContext
+from app.scheduling.schemas import LocalDate
 from app.security import owner_execution
 
 
@@ -59,6 +61,16 @@ def create_activity(data: ActivityInput, response: Response, context: Owner, ses
         view, tag = ActivityView.model_validate(row), activity_etag(row)
     response.headers['ETag'] = tag
     return view
+
+
+@ledger.get('/summary')
+def get_activity_summary(start_date: LocalDate, end_date: LocalDate, context: Owner, session: Database,
+                         task_id: LinkId | None = None, category_id: LinkId | None = None,
+                         topic_id: LinkId | None = None) -> ActivitySummary:
+    return activity_summary(
+        session, start_date=start_date, end_date=end_date, task_id=task_id,
+        category_id=category_id, topic_id=topic_id,
+    )
 
 
 @ledger.get('/{record_id}')
