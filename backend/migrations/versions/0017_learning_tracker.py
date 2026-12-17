@@ -58,8 +58,4 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_index('ix_activities_learning_topic_id', table_name='activities')
-    op.drop_constraint('fk_activities_learning_topic', 'activities', type_='foreignkey')
-    op.drop_column('activities', 'learning_topic_id')
-    op.drop_table('learning_topics')
-    op.drop_table('learning_roadmaps')
+    raise RuntimeError("To roll back learning history, restore a verified pre-upgrade backup.")

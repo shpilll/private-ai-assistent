@@ -58,10 +58,11 @@ class LearningService:
         if 'category_id' in values and values['category_id'] != row.category_id:
             category_id = values['category_id']
             self._reference(Category, category_id)
-            for topic in self._dependents(LearningTopic.roadmap_id, row.id):
+            topics = self._dependents(LearningTopic.roadmap_id, row.id)
+            for topic in self.session.scalars(topics):
                 if not topic.archived:
-                    self._validate_links({key: getattr(topic, key) for key in LINK_MODELS}, category_id,
-                                         allow_missing=True)
+                    links = {key: getattr(topic, key) for key in LINK_MODELS}
+                    self._validate_links(links, category_id, historical_links=links)
                 self._validate_activity_areas(topic.id, category_id)
         if values.get('status') == 'archived':
             self._require_no_active_topics(LearningTopic.roadmap_id, row.id)
@@ -94,11 +95,14 @@ class LearningService:
         if not active and not row.archived:
             self._require_no_active_topics(LearningTopic.parent_id, row.id)
         self._validate_hierarchy(row.id, roadmap, values.get('parent_id', row.parent_id), active=active)
+        if moving or (active and row.archived):
+            historical_links = {key: getattr(row, key) for key in LINK_MODELS}
+            links = {key: values.get(key, ids) for key, ids in historical_links.items()}
+            self._validate_links(links, roadmap.category_id, historical_links=historical_links)
+        else:
+            self._validate_links(values, roadmap.category_id)
         if moving:
-            self._validate_links({key: getattr(row, key) for key in LINK_MODELS if key not in values},
-                                 roadmap.category_id, allow_missing=True)
             self._validate_activity_areas(row.id, roadmap.category_id)
-        self._validate_links(values, roadmap.category_id)
         return self._update(row, values, 'update', context)
 
     def apply_archive_topic(self, record_id: int, *, context: ExecutionContext,
@@ -168,16 +172,17 @@ class LearningService:
         })
         return area.id if area is not None else None
 
-    def _validate_links(self, values, category_id, *, allow_missing=False):
+    def _validate_links(self, values, category_id, *, historical_links=None):
         for name, model in LINK_MODELS.items():
             if name not in values:
                 continue
             ids = values[name]
             if len(set(ids)) != len(ids):
                 raise HTTPException(422, f'{name} must not contain duplicate IDs')
+            previous_ids = set(historical_links.get(name, ())) if historical_links is not None else set()
             for record_id in ids:
                 row = self.session.get(model, record_id, populate_existing=True)
-                if row is None and allow_missing:
+                if row is None and record_id in previous_ids:
                     continue
                 if row is None:
                     raise InvalidReference()

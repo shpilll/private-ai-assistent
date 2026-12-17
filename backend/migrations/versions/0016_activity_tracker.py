@@ -67,4 +67,4 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_table('activities')
+    raise RuntimeError("To roll back owner activities, restore a verified pre-upgrade backup.")

@@ -8,7 +8,7 @@ from uuid import uuid4
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, insert, inspect
+from sqlalchemy import create_engine, delete, insert
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -191,8 +191,50 @@ class LearningTests(unittest.TestCase):
         self.assertEqual((restored.json()['status'], restored.json()['next_review_on']), ('not_started', '2026-12-19'))
 
 
+    def test_restore_revalidates_surviving_links_and_allows_explicit_repair(self):
+        roadmaps = '/api/learning/roadmaps'
+        topics = '/api/learning/topics'
+        original_area = self.request('POST', '/api/categories', 201, json={'title': 'First area'}).json()['id']
+        new_area = self.request('POST', '/api/categories', 201, json={'title': 'New area'}).json()['id']
+        roadmap = self.request('POST', roadmaps, 201, json={
+            'title': 'Roadmap', 'category_id': original_area, 'learning_goal': 'Practice',
+        })
+        old_task = self.request('POST', '/api/tasks', 201, json={
+            'title': 'Old area task', 'category_id': original_area,
+        }).json()['id']
+        new_task = self.request('POST', '/api/tasks', 201, json={
+            'title': 'New area task', 'category_id': new_area,
+        }).json()['id']
+        removed_note = self.request('POST', '/api/notes', 201, json={
+            'title': 'Removed note', 'body': 'Study notes', 'category_id': original_area,
+        }).json()['id']
+        topic = self.request('POST', topics, 201, json={
+            'title': 'Topic', 'roadmap_id': roadmap.json()['id'],
+            'linked_task_ids': [old_task], 'linked_note_ids': [removed_note],
+        })
+        topic_path = f"{topics}/{topic.json()['id']}"
+        roadmap_path = f"{roadmaps}/{roadmap.json()['id']}"
+        roadmap_headers = {'If-Match': roadmap.headers['ETag']}
+        self.request('PATCH', roadmap_path, 422, headers=roadmap_headers, json={'category_id': new_area})
+        self.request('DELETE', topic_path, 204, headers={'If-Match': topic.headers['ETag']})
+        self.request('DELETE', f'/api/notes/{removed_note}', 204)
+        self.request('PATCH', roadmap_path, headers=roadmap_headers, json={'category_id': new_area})
+        archived = self.request('GET', topic_path)
+        headers = {'If-Match': archived.headers['ETag']}
+        self.request('PATCH', topic_path, 422, headers=headers, json={'archived': False})
+        self.request('PATCH', topic_path, 422, headers=headers, json={
+            'archived': False, 'linked_task_ids': [new_task], 'linked_document_ids': [99999],
+        })
+        restored = self.request('PATCH', topic_path, headers=headers, json={
+            'archived': False, 'linked_task_ids': [new_task], 'linked_note_ids': [removed_note],
+        }).json()
+        self.assertEqual(restored['linked_task_ids'], [new_task])
+        self.assertEqual(restored['linked_note_ids'], [removed_note])
+        self.assertFalse(restored['archived'])
+
+
 class LearningMigrationTests(unittest.TestCase):
-    def test_existing_activity_row_and_validator_survive_upgrade_and_downgrade(self):
+    def setUp(self):
         name = 'learning_migration_' + uuid4().hex
         url = database_url()
         admin = create_engine(url.set(database='postgres'), isolation_level='AUTOCOMMIT')
@@ -205,17 +247,26 @@ class LearningMigrationTests(unittest.TestCase):
                 conn.exec_driver_sql(f'DROP DATABASE {name}')
 
         self.addCleanup(drop_database)
-        engine = create_engine(url.set(database=name))
-        self.addCleanup(engine.dispose)
+        self.engine = create_engine(url.set(database=name))
+        self.addCleanup(self.engine.dispose)
         self.enterContext(patch.dict(os.environ, POSTGRES_DB=name))
-        config = Config('alembic.ini')
-        command.upgrade(config, '0016_activity_tracker')
-        with engine.begin() as conn:
-            legacy = dict(conn.exec_driver_sql("""
+        self.config = Config('alembic.ini')
+        command.upgrade(self.config, '0016_activity_tracker')
+        with self.engine.begin() as conn:
+            self.legacy = dict(conn.exec_driver_sql("""
                 INSERT INTO activities(source, state, created_at, updated_at, version, outcome)
                 VALUES ('manual', 'recorded', '2026-02-01 02:00:00+00', '2026-02-02 02:00:00+00', 7, 'Retained')
                 RETURNING *
             """).mappings().one())
+
+    def test_populated_activity_downgrade_is_blocked(self):
+        with self.assertRaisesRegex(RuntimeError, 'restore a verified pre-upgrade backup'):
+            command.downgrade(self.config, '0015_owner_action_proposals')
+        with self.engine.connect() as conn:
+            self.assertEqual(dict(conn.exec_driver_sql('SELECT * FROM activities').mappings().one()), self.legacy)
+
+    def test_legacy_activity_validator_and_new_learning_rows_survive_blocked_downgrade(self):
+        engine, config, legacy = self.engine, self.config, self.legacy
         tag = strong_etag('activities', legacy)
         command.upgrade(config, '0017_learning_tracker')
         with Session(engine) as session:
@@ -226,7 +277,23 @@ class LearningMigrationTests(unittest.TestCase):
             upgraded = dict(conn.exec_driver_sql('SELECT * FROM activities').mappings().one())
             self.assertIsNone(upgraded.pop('learning_topic_id'))
             self.assertEqual(upgraded, legacy)
-        command.downgrade(config, '0016_activity_tracker')
+        with engine.begin() as conn:
+            roadmap_id = conn.exec_driver_sql(
+                "INSERT INTO learning_roadmaps(title, category_id, learning_goal, status, created_at, updated_at) "
+                "VALUES ('Roadmap', (SELECT min(id) FROM categories), 'Study', 'active', now(), now()) RETURNING id"
+            ).scalar_one()
+            topic_id = conn.exec_driver_sql(
+                "INSERT INTO learning_topics(roadmap_id, title, position, status, created_at, updated_at, "
+                "linked_task_ids, linked_note_ids, linked_document_ids) "
+                "VALUES (%s, 'Topic', 0, 'not_started', now(), now(), '{}', '{}', '{}') RETURNING id",
+                (roadmap_id,),
+            ).scalar_one()
+            conn.exec_driver_sql('UPDATE activities SET learning_topic_id=%s', (topic_id,))
+        with self.assertRaisesRegex(RuntimeError, 'restore a verified pre-upgrade backup'):
+            command.downgrade(config, '0016_activity_tracker')
         with engine.connect() as conn:
-            self.assertEqual(dict(conn.exec_driver_sql('SELECT * FROM activities').mappings().one()), legacy)
-        self.assertNotIn('learning_topics', inspect(engine).get_table_names())
+            self.assertEqual(conn.exec_driver_sql('SELECT id FROM learning_roadmaps').scalar_one(), roadmap_id)
+            self.assertEqual(conn.exec_driver_sql('SELECT id FROM learning_topics').scalar_one(), topic_id)
+            retained = dict(conn.exec_driver_sql('SELECT * FROM activities').mappings().one())
+            self.assertEqual(retained.pop('learning_topic_id'), topic_id)
+            self.assertEqual(retained, legacy)
