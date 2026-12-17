@@ -85,7 +85,8 @@ class LearningService:
         if topic.archived or roadmap.status == 'archived':
             raise HTTPException(409, 'Restore the topic and roadmap before recording evidence')
 
-        values = data.model_dump(exclude={'review_task', 'next_review_on'})
+        values = data.model_dump(exclude={'review_task', 'next_review_on', 'status'})
+        status = data.status if data.status is not None else topic.status
         self._validate_links(values, roadmap.category_id)
         next_review_on = (
             data.next_review_on if 'next_review_on' in data.model_fields_set else topic.next_review_on
@@ -96,11 +97,11 @@ class LearningService:
 
         now = self.now().astimezone(UTC)
         record = LearningRecord(
-            **values, topic_id=topic.id, previous_status=topic.status, next_review_on=next_review_on,
+            **values, topic_id=topic.id, previous_status=topic.status, status=status, next_review_on=next_review_on,
             review_task_id=review_task_id, created_at=now,
         )
         self.session.add(record)
-        topic.status = data.status
+        topic.status = status
         topic.last_studied_on = max(topic.last_studied_on or data.local_date, data.local_date)
         topic.next_review_on = next_review_on
         if review_task_id is not None:

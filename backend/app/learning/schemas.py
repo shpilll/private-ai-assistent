@@ -3,7 +3,8 @@
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from app.knowledge.schemas import LinkId
 from app.scheduling.schemas import LocalDate
@@ -133,9 +134,16 @@ class LearningEvidenceFields(BaseModel):
 class LearningRecordInput(LearningEvidenceFields):
     model_config = ConfigDict(extra='forbid')
 
-    status: TopicStatus
+    status: TopicStatus | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     next_review_on: LocalDate | None = None
     review_task: ReviewTaskInput | None = None
+
+    @field_validator('status')
+    @classmethod
+    def require_explicit_status_value(cls, status: TopicStatus | None) -> TopicStatus:
+        if status is None:
+            raise ValueError('Omit status to preserve the current assessment')
+        return status
 
 
 class LearningRecordView(LearningEvidenceFields):

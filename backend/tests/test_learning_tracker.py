@@ -276,6 +276,23 @@ class LearningTests(unittest.TestCase):
         self.assertEqual({row['id']: row for row in records}[first.json()['id']], first.json())
         self.assertEqual(len(records), 4)
 
+    def test_factual_evidence_can_omit_status(self):
+        path, headers = self.evidence_fixture()
+        original = self.request('POST', path + '/records', 201, headers=headers, json={
+            'kind': 'study', 'local_date': '2026-02-01', 'status': 'in_progress',
+        })
+        headers = {'If-Match': original.headers['ETag']}
+        factual = {'kind': 'study', 'local_date': '2026-02-03', 'result': 'Solved one example'}
+        self.request('POST', path + '/records', 422, headers=headers, json={**factual, 'status': None})
+        second = self.request('POST', path + '/records', 201, headers=headers, json=factual)
+        self.assertEqual(second.json()['previous_status'], 'in_progress')
+        self.assertEqual(second.json()['status'], 'in_progress')
+        self.assertEqual(second.json()['result'], factual['result'])
+        topic = self.request('GET', path).json()
+        self.assertEqual((topic['status'], topic['last_studied_on']), ('in_progress', '2026-02-03'))
+        self.assertNotEqual(second.headers['ETag'], original.headers['ETag'])
+        self.request('POST', path + '/records', 412, headers=headers, json=factual)
+
     def test_review_task_concurrent_exact_version(self):
         path, headers = self.evidence_fixture()
         barrier = Barrier(2)
