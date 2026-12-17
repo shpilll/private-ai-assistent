@@ -8,10 +8,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.activity.models import Activity
-from app.activity.schemas import ActivityInput, ActivityPatch, TIMING_FIELDS
+from app.activity.schemas import (
+    MAX_DURATION, TIMING_FIELDS, ActivityInput, ActivityPatch, CompletionActivityInput, TimerStart,
+)
 from app.db.models import Category, OperationAudit, Task
 from app.db.records import InvalidReference, RecordMissing
-from app.knowledge.service import acquire_core_lock, resolve_task_area, resource_etag
+from app.knowledge.service import CoreService, Operation, acquire_core_lock, resolve_task_area, resource_etag
 from app.policy import ExecutionContext, Origin
 from app.scheduling.calendar import day_window
 from app.scheduling.models import SchedulingSettings
@@ -50,13 +52,76 @@ class ActivityService:
     def apply_create(self, data: ActivityInput, *, context: ExecutionContext) -> Activity:
         _owner(context)
         acquire_core_lock(self.session)
-        task_id, category_id = self._links(data.task_id, data.category_id)
+        return self._record(data.task_id, data, context)
+
+    def _record(self, task_id: int | None, data: ActivityPatch, context: ExecutionContext) -> Activity:
+        task_id, category_id = self._links(task_id, data.category_id)
         now = self._timestamp()
+        timing = self._timing(data) if data.model_fields_set & TIMING_FIELDS else {}
         row = Activity(task_id=task_id, category_id=category_id, outcome=data.outcome, comment=data.comment,
-                       source='manual', state='recorded', created_at=now, updated_at=now, **self._timing(data))
+                       source='manual', state='recorded', created_at=now, updated_at=now, **timing)
         self._check_overlap(row)
         self.session.add(row)
         return self._audit(row, 'activity_create', context)
+
+    def active(self, *, context: ExecutionContext) -> Activity | None:
+        _owner(context)
+        query = select(Activity).where(Activity.state == 'running').limit(1)
+        return self.session.scalar(query.execution_options(populate_existing=True))
+
+    def apply_start(self, data: TimerStart, *, context: ExecutionContext) -> Activity:
+        _owner(context)
+        acquire_core_lock(self.session)
+        if self.active(context=context) is not None:
+            raise HTTPException(409, 'An activity timer is already running')
+        task_id, category_id = self._links(data.task_id, None)
+        now = self.now().astimezone(UTC)
+        row = Activity(task_id=task_id, category_id=category_id, source='timer', state='running',
+                       started_at=now.replace(microsecond=0), created_at=now, updated_at=now)
+        self._check_overlap(row)
+        self.session.add(row)
+        return self._audit(row, 'timer_start', context)
+
+    def apply_stop(self, record_id: int, *, context: ExecutionContext) -> Activity:
+        _owner(context)
+        acquire_core_lock(self.session)
+        row, _ = self.get(record_id, context=context)
+        if row.source != 'timer' or row.state == 'cancelled':
+            raise HTTPException(409, 'Activity cannot be stopped as a timer')
+        if row.state == 'recorded':
+            return row
+        now = self.now().astimezone(UTC)
+        # The timer interval has whole-second bounds, but the early-stop guard uses the actual start instant.
+        if (now - row.created_at).total_seconds() < 1:
+            raise HTTPException(409, 'Wait at least one second before stopping the timer')
+        end = now.replace(microsecond=0)
+        duration = int((end - row.started_at).total_seconds())
+        if not 0 < duration <= MAX_DURATION:
+            raise HTTPException(409, 'Timer duration is outside the supported range')
+        row.state, row.ended_at, row.duration_seconds = 'recorded', end, duration
+        with self.session.no_autoflush:
+            self._check_overlap(row)
+        return self._changed(row, 'timer_stop', context, now=now)
+
+    def apply_cancel_timer(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> Activity:
+        row = self._for_change(record_id, context, if_match)
+        if row.source != 'timer' or row.state != 'running':
+            raise HTTPException(409, 'Only a running timer can be cancelled here')
+        return self._cancel(row, context)
+
+    def apply_complete_task(self, task_id: int, data: CompletionActivityInput | None, *,
+                            context: ExecutionContext, if_match: str | None) -> tuple[Task, Activity | None]:
+        _owner(context)
+        core = CoreService(self.session, Task)
+        command = core.prepare(Operation.UPDATE, record_id=task_id, values={'status': 'done'})
+        current = core.review_owner_command(command, context, if_match=if_match)
+        if current.status == 'done':
+            raise HTTPException(409, 'Task is already complete')
+        if data is not None and data.task_id is not None and data.task_id != task_id:
+            raise HTTPException(422, 'Activity must refer to the task being completed')
+        task = core.apply(command, context, if_match=if_match, require_if_match=True)
+        activity = self._record(task_id, data, context) if data is not None and data.model_fields_set else None
+        return task, activity
 
     def apply_update(self, record_id: int, data: ActivityPatch, *, context: ExecutionContext,
                      if_match: str | None) -> Activity:
@@ -88,6 +153,9 @@ class ActivityService:
 
     def apply_cancel(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> Activity:
         row = self._for_change(record_id, context, if_match)
+        return self._cancel(row, context)
+
+    def _cancel(self, row: Activity, context: ExecutionContext) -> Activity:
         row.state = 'cancelled'
         return self._changed(row, 'activity_cancel', context)
 
@@ -160,9 +228,12 @@ class ActivityService:
         if self.session.scalar(select(query.exists())):
             raise HTTPException(409, 'Activity conflicts with an existing time record')
 
-    def _changed(self, row: Activity, operation: str, context: ExecutionContext) -> Activity:
+    def _changed(self, row: Activity, operation: str, context: ExecutionContext, *,
+                 now: datetime | None = None) -> Activity:
+        if now is None:
+            now = self.now().astimezone(UTC) if row.source == 'timer' else self._timestamp()
         row.version += 1
-        row.updated_at = self._timestamp()
+        row.updated_at = max(row.updated_at, now)
         return self._audit(row, operation, context)
 
     def _audit(self, row: Activity, operation: str, context: ExecutionContext) -> Activity:

@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-from app.knowledge.schemas import LinkId
+from app.knowledge.schemas import LinkId, TaskView
 from app.scheduling.schemas import LocalDate, UtcTimestamp
 
 
@@ -60,6 +60,21 @@ class ActivityInput(ActivityPatch):
         return self
 
 
+class TimerStart(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    task_id: LinkId
+
+
+class CompletionActivityInput(ActivityPatch):
+    @model_validator(mode='after')
+    def require_activity_evidence(self):
+        if self.model_fields_set and not self.model_fields_set & TIMING_FIELDS:
+            if not (self.outcome or self.comment):
+                raise ValueError('Activity without timing requires an outcome or comment')
+        return self
+
+
 class ActivityView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -79,3 +94,8 @@ class ActivityView(BaseModel):
     created_at: datetime
     updated_at: datetime
     version: int
+
+
+class CompletionActivityView(BaseModel):
+    task: TaskView
+    activity: ActivityView | None

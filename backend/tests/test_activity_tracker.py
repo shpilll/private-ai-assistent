@@ -1,15 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from unittest.mock import patch
 import unittest
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.activity.models import Activity
-from app.db.models import OperationAudit
+from app.db.models import OperationAudit, TaskStatusHistory
 from app.db.database import Base, make_engine
 from app.main import app
 from http_helpers import owner_headers
@@ -201,3 +203,147 @@ class ActivityTests(unittest.TestCase):
         moved_again = self.request('PATCH', path, headers={'If-Match': cleared.headers['ETag']},
                                    json={'task_id': destination})
         self.assertEqual((moved_again.json()['task_id'], moved_again.json()['category_id']), (destination, area_b))
+
+    def test_timer_serialization_replay_and_cancellation(self):
+        timer = '/api/activity-timer'
+        tasks = [self.request('POST', '/api/tasks', 201, json={'title': title}).json()['id']
+                 for title in ('First', 'Second')]
+        barrier = Barrier(2)
+
+        def start(task_id):
+            client = TestClient(app, headers=owner_headers(), raise_server_exceptions=False)
+            try:
+                barrier.wait(timeout=10)
+                return client.post(timer, json={'task_id': task_id}).status_code
+            finally:
+                client.close()
+
+        now = datetime(2026, 11, 1, 5, 59, 59, tzinfo=UTC)
+        with patch('app.activity.service.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(sorted(pool.map(start, tasks)), [201, 409])
+            current = self.request('GET', timer)
+            row = current.json()
+            timer_id, task_id = row['id'], row['task_id']
+            stop = f'{timer}/{timer_id}/stop'
+            self.request('POST', stop, 409)
+            self.request('POST', PATH, 409, json={
+                'started_at': '2026-11-01T06:00:00Z', 'ended_at': '2026-11-01T06:01:00Z',
+            })
+            settings = self.request('GET', '/api/schedule/settings')
+            self.request('PATCH', '/api/schedule/settings', headers={'If-Match': settings.headers['ETag']},
+                         json={'timezone': 'America/New_York'})
+            clock.now.return_value = now + timedelta(seconds=2)
+            result = self.request('POST', stop)
+            self.assertEqual(result.json()['ended_at'], '2026-11-01T06:00:01Z')
+            self.assertEqual(result.json()['duration_seconds'], 2)
+            self.assertIsNone(self.request('GET', timer).json())
+            self.assertNotEqual(self.request('GET', f'/api/tasks/{task_id}').json()['status'], 'done')
+            self.request('POST', PATH, 409, json={
+                'task_id': task_id, 'local_date': '2026-11-01', 'duration_seconds': 60,
+            })
+            clock.now.return_value = now + timedelta(minutes=5)
+            new = self.request('POST', timer, 201, json={'task_id': task_id})
+            replay = self.request('POST', stop)
+            self.assertEqual(replay.json(), result.json())
+            self.assertEqual(replay.headers['ETag'], result.headers['ETag'])
+            self.assertEqual(self.request('GET', timer).json()['id'], new.json()['id'])
+            with self.engine.connect() as conn:
+                self.assertEqual(conn.scalar(select(func.count()).select_from(Activity)), 2)
+                self.assertEqual(conn.scalar(select(func.count()).select_from(OperationAudit).where(
+                    OperationAudit.operation == 'timer_stop', OperationAudit.object_id == timer_id,
+                )), 1)
+            fixed = self.request('PATCH', f'{PATH}/{timer_id}', headers={'If-Match': result.headers['ETag']},
+                                 json={'outcome': 'Verified'})
+            self.assertEqual(fixed.json()['outcome'], 'Verified')
+            new_id = new.json()['id']
+            self.request('DELETE', f'{timer}/{new_id}', 428)
+            self.request('DELETE', f'{timer}/{new_id}', 204, headers={'If-Match': new.headers['ETag']})
+            self.assertEqual(self.request('GET', f'{PATH}/{new_id}').json()['state'], 'cancelled')
+            self.request('POST', f'{timer}/{new_id}/stop', 409)
+            with self.engine.connect() as conn:
+                self.assertEqual(conn.scalar(select(func.count()).select_from(OperationAudit).where(
+                    OperationAudit.operation == 'activity_cancel', OperationAudit.object_id == new_id,
+                )), 1)
+
+    def test_completion_and_activity_share_one_transaction(self):
+        task = self.request('POST', '/api/tasks', 201, json={'title': 'Combined', 'estimated_minutes': 90}).json()
+        task_path = f"/api/tasks/{task['id']}"
+        target = f'{task_path}/complete-with-activity'
+        match = {'If-Match': self.request('GET', task_path).headers['ETag']}
+        self.request('POST', target, 428, json=TIMED)
+        self.request('POST', target, 412, headers={'If-Match': '"stale"'}, json=TIMED)
+        self.request('POST', PATH, 201, json=TIMED)
+        self.request('POST', target, 409, headers=match, json=TIMED)
+        # Reject the activity audit inside PostgreSQL after the task has been updated and flushed.
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(
+                f"ALTER TABLE {self.schema}.operation_audit ADD CONSTRAINT test_reject_activity "
+                "CHECK (object_type <> 'activity' OR object_id = 1)"
+            )
+        self.request('POST', target, 500, headers=match, json={'outcome': 'Verified'})
+        self.assertEqual(self.request('GET', task_path).json(), task)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(func.count()).select_from(TaskStatusHistory)), 0)
+            self.assertEqual(conn.scalar(select(func.count()).select_from(Activity)), 1)
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(f"ALTER TABLE {self.schema}.operation_audit DROP CONSTRAINT test_reject_activity")
+        recorded = self.request('POST', target, headers=match, json={'outcome': 'Verified', 'comment': 'Done'}).json()
+        self.assertEqual(recorded['task']['status'], 'done')
+        self.assertEqual(recorded['activity']['task_id'], task['id'])
+        self.assertEqual(recorded['activity']['outcome'], 'Verified')
+        self.assertEqual(recorded['activity']['comment'], 'Done')
+        self.assertIsNone(recorded['activity']['duration_seconds'])
+        current = self.request('GET', task_path)
+        self.request('POST', target, 409, headers={'If-Match': current.headers['ETag']}, json={'outcome': 'Again'})
+        other = self.request('POST', '/api/tasks', 201, json={'title': 'Ordinary', 'estimated_minutes': 40}).json()
+        self.request('PATCH', f"/api/tasks/{other['id']}", json={'status': 'done'})
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.scalar(select(func.count()).select_from(TaskStatusHistory)), 2)
+            self.assertEqual(conn.scalar(select(func.count()).select_from(Activity)), 2)
+
+    def test_complete_with_timing_or_without_activity(self):
+        task = self.request('POST', '/api/tasks', 201, json={'title': 'Timed'}).json()
+        path = f"/api/tasks/{task['id']}"
+        match = {'If-Match': self.request('GET', path).headers['ETag']}
+        target = f'{path}/complete-with-activity'
+        self.request('POST', target, 422, headers=match, json={**TIMED, 'task_id': task['id'] + 1})
+        response = self.request('POST', target, headers=match, json=TIMED)
+        self.assertEqual(response.json()['activity']['duration_seconds'], 1200)
+        self.assertEqual(response.json()['task']['status'], 'done')
+        self.assertEqual(response.headers['ETag'], self.request('GET', path).headers['ETag'])
+        other = self.request('POST', '/api/tasks', 201, json={'title': 'Untimed'}).json()
+        path = f"/api/tasks/{other['id']}"
+        result = self.request('POST', f'{path}/complete-with-activity',
+                              headers={'If-Match': self.request('GET', path).headers['ETag']}).json()
+        self.assertEqual(result['task']['status'], 'done')
+        self.assertIsNone(result['activity'])
+
+    def test_timer_refuses_subsecond_stop_across_a_second_boundary(self):
+        task = self.request('POST', '/api/tasks', 201, json={'title': 'Timer'}).json()
+        start = datetime(2026, 1, 1, 0, 0, 0, 900000, tzinfo=UTC)
+        with patch('app.activity.service.datetime', wraps=datetime) as clock:
+            clock.now.return_value = start
+            row = self.request('POST', '/api/activity-timer', 201, json={'task_id': task['id']}).json()
+            stop = f"/api/activity-timer/{row['id']}/stop"
+            clock.now.return_value = start + timedelta(milliseconds=200)
+            self.request('POST', stop, 409)
+            self.assertEqual(self.request('GET', '/api/activity-timer').json(), row)
+            clock.now.return_value = start + timedelta(seconds=1)
+            self.assertEqual(self.request('POST', stop).json()['duration_seconds'], 1)
+
+    def test_timer_cancellation_keeps_update_timestamp_monotonic(self):
+        task = self.request('POST', '/api/tasks', 201, json={'title': 'Timer'}).json()
+        start = datetime(2026, 1, 1, 0, 0, 0, 100000, tzinfo=UTC)
+        with patch('app.activity.service.datetime', wraps=datetime) as clock:
+            for delay, expected in ((200, '2026-01-01T00:00:00.300000Z'), (-200, '2026-01-01T00:00:00.100000Z')):
+                with self.subTest(delay=delay):
+                    clock.now.return_value = start
+                    result = self.request('POST', '/api/activity-timer', 201, json={'task_id': task['id']})
+                    record_id = result.json()['id']
+                    clock.now.return_value = start + timedelta(milliseconds=delay)
+                    self.request('DELETE', f'/api/activity-timer/{record_id}', 204,
+                                 headers={'If-Match': result.headers['ETag']})
+                    row = self.request('GET', f'{PATH}/{record_id}').json()
+                    self.assertEqual(row['updated_at'], expected)
