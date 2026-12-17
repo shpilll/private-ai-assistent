@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -224,7 +225,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(decided.model_dump(mode="json")["result"], {"plan_id": 1})
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
-                             "0015_owner_action_proposals")
+                             ScriptDirectory.from_config(self.config).get_current_head())
             self.assertEqual(conn.exec_driver_sql(
                 "SELECT to_jsonb(p) - 'result_object_id' - 'result_object_type' FROM proposals p"
             ).scalar_one(), before)
@@ -500,7 +501,7 @@ class MigrationTests(unittest.TestCase):
         command.upgrade(self.config, "head")
         with self.engine.connect() as conn:
             self.assertEqual(conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
-                             "0015_owner_action_proposals")
+                             ScriptDirectory.from_config(self.config).get_current_head())
             self.assertIsNone(conn.exec_driver_sql("SELECT result_plan_id FROM proposals").scalar_one())
             self.assertEqual(conn.exec_driver_sql("SELECT * FROM workflow_receipts").all(), receipts)
             self.assertTrue(conn.exec_driver_sql("""

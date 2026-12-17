@@ -1,0 +1,173 @@
+"""Owner activity queries and writes within the caller's transaction."""
+
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session
+
+from app.activity.models import Activity
+from app.activity.schemas import ActivityInput, ActivityPatch, TIMING_FIELDS
+from app.db.models import Category, OperationAudit, Task
+from app.db.records import InvalidReference, RecordMissing
+from app.knowledge.service import acquire_core_lock, resolve_task_area, resource_etag
+from app.policy import ExecutionContext, Origin
+from app.scheduling.calendar import day_window
+from app.scheduling.models import SchedulingSettings
+
+
+def _owner(context: ExecutionContext) -> None:
+    if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
+        raise HTTPException(403, 'Owner execution is required')
+
+
+class ActivityService:
+    def __init__(self, session: Session, *, now=None):
+        self.session = session
+        self.now = now or (lambda: datetime.now(UTC))
+
+    def get(self, record_id: int, *, context: ExecutionContext) -> tuple[Activity, str]:
+        _owner(context)
+        row = self.session.get(Activity, record_id, populate_existing=True)
+        if row is None:
+            raise RecordMissing()
+        return row, resource_etag(row)
+
+    def list(self, *, context: ExecutionContext, offset: int, limit: int,
+             task_id: int | None = None, category_id: int | None = None) -> list[Activity]:
+        _owner(context)
+        if offset < 0 or not 1 <= limit <= 200:
+            raise HTTPException(422, 'Invalid activity page')
+        query = select(Activity).where(Activity.state == 'recorded')
+        if task_id is not None:
+            query = query.where(Activity.task_id == task_id)
+        if category_id is not None:
+            query = query.where(Activity.category_id == category_id)
+        query = query.order_by(Activity.id.desc()).offset(offset).limit(limit)
+        return list(self.session.scalars(query.execution_options(populate_existing=True)))
+
+    def apply_create(self, data: ActivityInput, *, context: ExecutionContext) -> Activity:
+        _owner(context)
+        acquire_core_lock(self.session)
+        task_id, category_id = self._links(data.task_id, data.category_id)
+        now = self._timestamp()
+        row = Activity(task_id=task_id, category_id=category_id, outcome=data.outcome, comment=data.comment,
+                       source='manual', state='recorded', created_at=now, updated_at=now, **self._timing(data))
+        self._check_overlap(row)
+        self.session.add(row)
+        return self._audit(row, 'activity_create', context)
+
+    def apply_update(self, record_id: int, data: ActivityPatch, *, context: ExecutionContext,
+                     if_match: str | None) -> Activity:
+        row = self._for_change(record_id, context, if_match)
+        if row.state != 'recorded':
+            raise HTTPException(409, 'Only recorded activities can be corrected')
+        values = data.model_dump(exclude_unset=True, exclude=TIMING_FIELDS)
+        if values.keys() & {'task_id', 'category_id'}:
+            task_id = values.get('task_id', row.task_id)
+            # A reassigned task supplies its own default area.
+            existing_category = row.category_id if task_id == row.task_id or task_id is None else None
+            values['task_id'], values['category_id'] = self._links(
+                task_id, values.get('category_id', existing_category),
+            )
+        if data.model_fields_set & TIMING_FIELDS:
+            # Resubmitting the same report keeps its original calendar interpretation.
+            if data.local_date != row.local_date or data.local_date is None:
+                values.update(self._timing(data))
+            else:
+                values['duration_seconds'] = data.duration_seconds
+        changes = {key: value for key, value in values.items() if getattr(row, key) != value}
+        if not changes:
+            return row
+        for key, value in changes.items():
+            setattr(row, key, value)
+        if changes.keys() & (TIMING_FIELDS | {'task_id', 'category_id'}):
+            with self.session.no_autoflush:
+                self._check_overlap(row)
+        return self._changed(row, 'activity_update', context)
+
+    def apply_cancel(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> Activity:
+        row = self._for_change(record_id, context, if_match)
+        row.state = 'cancelled'
+        return self._changed(row, 'activity_cancel', context)
+
+    def _timestamp(self) -> datetime:
+        return self.now().astimezone(UTC).replace(microsecond=0)
+
+    def _for_change(self, record_id: int, context: ExecutionContext, if_match: str | None) -> Activity:
+        _owner(context)
+        acquire_core_lock(self.session)
+        row, tag = self.get(record_id, context=context)
+        if if_match is None:
+            raise HTTPException(428, 'Supply the current strong ETag in If-Match')
+        if if_match != tag:
+            raise HTTPException(412, 'If-Match must be the exact current strong resource ETag')
+        if row.state == 'cancelled':
+            raise HTTPException(409, 'Activity is cancelled')
+        return row
+
+    def _links(self, task_id: int | None, category_id: int | None) -> tuple[int | None, int | None]:
+        if task_id is not None:
+            task = self.session.get(Task, task_id, populate_existing=True)
+            if task is None:
+                raise InvalidReference()
+            area = resolve_task_area(self.session, {
+                'category_id': task.category_id, 'project_id': task.project_id, 'goal_id': task.goal_id,
+            })
+            if area is not None:
+                if category_id is not None and category_id != area.id:
+                    raise HTTPException(422, 'Activity area conflicts with the task area')
+                category_id = area.id
+        if category_id is not None and self.session.get(Category, category_id, populate_existing=True) is None:
+            raise InvalidReference()
+        return task_id, category_id
+
+    def _timing(self, data: ActivityPatch) -> dict:
+        if data.local_date is not None:
+            settings = self.session.get(SchedulingSettings, 1, populate_existing=True)
+            # Reports can precede calendar setup. Interpret their day in UTC until a zone is configured.
+            window = day_window(data.local_date, ZoneInfo(settings.timezone or 'UTC'))
+            return dict(local_date=data.local_date, day_start_at=window.start_at, day_end_at=window.end_at,
+                        started_at=None, ended_at=None, duration_seconds=data.duration_seconds)
+        return dict(local_date=None, day_start_at=None, day_end_at=None, started_at=data.started_at,
+                    ended_at=data.ended_at, duration_seconds=int((data.ended_at - data.started_at).total_seconds()))
+
+    def _check_overlap(self, row: Activity) -> None:
+        identity = Activity.task_id == row.task_id
+        if row.task_id is None:
+            identity = and_(identity, Activity.category_id == row.category_id)
+        if row.started_at is not None:
+            exact = and_(Activity.started_at.is_not(None),
+                         or_(Activity.ended_at.is_(None), Activity.ended_at > row.started_at))
+            reported = and_(identity, Activity.day_end_at > row.started_at)
+            if row.ended_at is not None:
+                exact = and_(exact, Activity.started_at < row.ended_at)
+                reported = and_(reported, Activity.day_start_at < row.ended_at)
+            conflict = or_(exact, reported)
+        elif row.local_date is not None:
+            exact = and_(Activity.started_at < row.day_end_at,
+                         or_(Activity.ended_at.is_(None), Activity.ended_at > row.day_start_at))
+            duplicate = and_(Activity.local_date == row.local_date, Activity.duration_seconds == row.duration_seconds)
+            conflict = and_(identity, or_(exact, duplicate))
+        else:
+            return
+        query = select(Activity.id).where(Activity.state != 'cancelled', conflict)
+        if row.id is not None:
+            query = query.where(Activity.id != row.id)
+        if self.session.scalar(select(query.exists())):
+            raise HTTPException(409, 'Activity conflicts with an existing time record')
+
+    def _changed(self, row: Activity, operation: str, context: ExecutionContext) -> Activity:
+        row.version += 1
+        row.updated_at = self._timestamp()
+        return self._audit(row, operation, context)
+
+    def _audit(self, row: Activity, operation: str, context: ExecutionContext) -> Activity:
+        self.session.flush()
+        self.session.add(OperationAudit(
+            request_id=context.request_id, origin=context.origin.value, actor_class='owner',
+            operation=operation, object_type='activity', object_id=row.id, result='applied',
+        ))
+        self.session.flush()
+        return row
