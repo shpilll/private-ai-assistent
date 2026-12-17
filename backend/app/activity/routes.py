@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.activity.schemas import (
     ActivityInput, ActivityPatch, ActivityView, CompletionActivityInput, CompletionActivityView, TimerStart,
 )
-from app.activity.service import ActivityService
+from app.activity.service import ActivityService, activity_etag
 from app.knowledge.routes import session_for_request
 from app.knowledge.schemas import LinkId, TaskView
 from app.knowledge.service import resource_etag
@@ -56,7 +56,7 @@ def list_activities(context: Owner, session: Database, offset: Annotated[int, Qu
 def create_activity(data: ActivityInput, response: Response, context: Owner, session: Database) -> ActivityView:
     with _write(session) as service:
         row = service.apply_create(data, context=context)
-        view, tag = ActivityView.model_validate(row), resource_etag(row)
+        view, tag = ActivityView.model_validate(row), activity_etag(row)
     response.headers['ETag'] = tag
     return view
 
@@ -72,7 +72,7 @@ def patch_activity(record_id: LinkId, data: ActivityPatch, response: Response, c
                    if_match: IfMatch) -> ActivityView:
     with _write(session) as service:
         row = service.apply_update(record_id, data, context=context, if_match=if_match)
-        view, tag = ActivityView.model_validate(row), resource_etag(row)
+        view, tag = ActivityView.model_validate(row), activity_etag(row)
     response.headers['ETag'] = tag
     return view
 
@@ -89,7 +89,7 @@ def active_timer(response: Response, context: Owner, session: Database) -> Activ
     row = ActivityService(session).active(context=context)
     if row is None:
         return None
-    response.headers['ETag'] = resource_etag(row)
+    response.headers['ETag'] = activity_etag(row)
     return ActivityView.model_validate(row)
 
 
@@ -97,7 +97,7 @@ def active_timer(response: Response, context: Owner, session: Database) -> Activ
 def start_timer(data: TimerStart, response: Response, context: Owner, session: Database) -> ActivityView:
     with _write(session) as service:
         row = service.apply_start(data, context=context)
-        view, tag = ActivityView.model_validate(row), resource_etag(row)
+        view, tag = ActivityView.model_validate(row), activity_etag(row)
     response.headers['ETag'] = tag
     return view
 
@@ -106,7 +106,7 @@ def start_timer(data: TimerStart, response: Response, context: Owner, session: D
 def stop_timer(record_id: LinkId, response: Response, context: Owner, session: Database) -> ActivityView:
     with _write(session) as service:
         row = service.apply_stop(record_id, context=context)
-        view, tag = ActivityView.model_validate(row), resource_etag(row)
+        view, tag = ActivityView.model_validate(row), activity_etag(row)
     response.headers['ETag'] = tag
     return view
 

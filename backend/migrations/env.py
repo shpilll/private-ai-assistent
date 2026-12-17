@@ -1,4 +1,5 @@
 from alembic import context
+from app.learning import models as learning_models
 from app.activity import models as activity_models  # Register the actual-time ledger.
 from app.agent import models as agent_models  # Register owner command receipts.
 from app.db import models  # Register knowledge tables in Base.metadata.

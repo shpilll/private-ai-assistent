@@ -30,6 +30,7 @@ class ActivityPatch(BaseModel):
 
     task_id: LinkId | None = None
     category_id: LinkId | None = None
+    learning_topic_id: LinkId | None = None
     started_at: WholeSeconds | None = None
     ended_at: WholeSeconds | None = None
     local_date: LocalDate | None = None
@@ -64,6 +65,7 @@ class TimerStart(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     task_id: LinkId
+    learning_topic_id: LinkId | None = None
 
 
 class CompletionActivityInput(ActivityPatch):
@@ -81,6 +83,7 @@ class ActivityView(BaseModel):
     id: int
     task_id: int | None
     category_id: int | None
+    learning_topic_id: int | None
     started_at: datetime | None
     ended_at: datetime | None
     local_date: date | None

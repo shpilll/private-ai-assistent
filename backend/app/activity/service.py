@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, inspect, or_, select
 from sqlalchemy.orm import Session
 
 from app.activity.models import Activity
@@ -13,7 +13,8 @@ from app.activity.schemas import (
 )
 from app.db.models import Category, OperationAudit, Task
 from app.db.records import InvalidReference, RecordMissing
-from app.knowledge.service import CoreService, Operation, acquire_core_lock, resolve_task_area, resource_etag
+from app.knowledge.service import CoreService, Operation, acquire_core_lock, resolve_task_area, resource_etag, strong_etag
+from app.learning.models import LearningRoadmap, LearningTopic
 from app.policy import ExecutionContext, Origin
 from app.scheduling.calendar import day_window
 from app.scheduling.models import SchedulingSettings
@@ -22,6 +23,15 @@ from app.scheduling.models import SchedulingSettings
 def _owner(context: ExecutionContext) -> None:
     if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
         raise HTTPException(403, 'Owner execution is required')
+
+
+def activity_etag(row: Activity) -> str:
+    if row.learning_topic_id is not None:
+        return resource_etag(row)
+    # Keep the strong validator issued by the pre-learning ledger for existing rows.
+    values = {column.key: getattr(row, column.key) for column in inspect(Activity).columns
+              if column.key != 'learning_topic_id'}
+    return strong_etag(row.__tablename__, values)
 
 
 class ActivityService:
@@ -34,7 +44,7 @@ class ActivityService:
         row = self.session.get(Activity, record_id, populate_existing=True)
         if row is None:
             raise RecordMissing()
-        return row, resource_etag(row)
+        return row, activity_etag(row)
 
     def list(self, *, context: ExecutionContext, offset: int, limit: int,
              task_id: int | None = None, category_id: int | None = None) -> list[Activity]:
@@ -55,10 +65,11 @@ class ActivityService:
         return self._record(data.task_id, data, context)
 
     def _record(self, task_id: int | None, data: ActivityPatch, context: ExecutionContext) -> Activity:
-        task_id, category_id = self._links(task_id, data.category_id)
+        task_id, category_id = self._links(task_id, data.category_id, topic_id=data.learning_topic_id, adding_topic=True)
         now = self._timestamp()
         timing = self._timing(data) if data.model_fields_set & TIMING_FIELDS else {}
-        row = Activity(task_id=task_id, category_id=category_id, outcome=data.outcome, comment=data.comment,
+        row = Activity(task_id=task_id, category_id=category_id, learning_topic_id=data.learning_topic_id,
+                       outcome=data.outcome, comment=data.comment,
                        source='manual', state='recorded', created_at=now, updated_at=now, **timing)
         self._check_overlap(row)
         self.session.add(row)
@@ -74,9 +85,10 @@ class ActivityService:
         acquire_core_lock(self.session)
         if self.active(context=context) is not None:
             raise HTTPException(409, 'An activity timer is already running')
-        task_id, category_id = self._links(data.task_id, None)
+        task_id, category_id = self._links(data.task_id, None, topic_id=data.learning_topic_id, adding_topic=True)
         now = self.now().astimezone(UTC)
-        row = Activity(task_id=task_id, category_id=category_id, source='timer', state='running',
+        row = Activity(task_id=task_id, category_id=category_id, learning_topic_id=data.learning_topic_id,
+                       source='timer', state='running',
                        started_at=now.replace(microsecond=0), created_at=now, updated_at=now)
         self._check_overlap(row)
         self.session.add(row)
@@ -130,10 +142,13 @@ class ActivityService:
             raise HTTPException(409, 'Only recorded activities can be corrected')
         values = data.model_dump(exclude_unset=True, exclude=TIMING_FIELDS)
         task_id = values.get('task_id', row.task_id)
-        if 'category_id' in values or task_id != row.task_id:
+        topic_id = values.get('learning_topic_id', row.learning_topic_id)
+        adding_topic = topic_id is not None and topic_id != row.learning_topic_id
+        if 'category_id' in values or task_id != row.task_id or topic_id != row.learning_topic_id:
             fallback = row.category_id if 'category_id' not in values else None
+            requested_category = values.get('category_id', fallback if adding_topic else None)
             values['task_id'], values['category_id'] = self._links(
-                task_id, values.get('category_id'), fallback_category_id=fallback,
+                task_id, requested_category, fallback_category_id=fallback, topic_id=topic_id, adding_topic=adding_topic,
             )
         if data.model_fields_set & TIMING_FIELDS:
             # Resubmitting the same report keeps its original calendar interpretation.
@@ -175,7 +190,19 @@ class ActivityService:
         return row
 
     def _links(self, task_id: int | None, category_id: int | None, *,
-               fallback_category_id: int | None = None) -> tuple[int | None, int | None]:
+               fallback_category_id: int | None = None, topic_id: int | None = None,
+               adding_topic: bool = False) -> tuple[int | None, int | None]:
+        if topic_id is not None:
+            topic = self.session.get(LearningTopic, topic_id, populate_existing=True)
+            if topic is None:
+                raise InvalidReference()
+            roadmap = self.session.get(LearningRoadmap, topic.roadmap_id, populate_existing=True)
+            if adding_topic and (topic.archived or roadmap.status == 'archived'):
+                raise HTTPException(422, 'New activity links require an unarchived learning topic')
+            if roadmap.category_id is not None:
+                if category_id is not None and category_id != roadmap.category_id:
+                    raise HTTPException(422, 'Activity area conflicts with the learning roadmap area')
+                category_id = roadmap.category_id
         if task_id is not None:
             task = self.session.get(Task, task_id, populate_existing=True)
             if task is None:

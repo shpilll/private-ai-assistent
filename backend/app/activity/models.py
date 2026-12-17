@@ -48,6 +48,9 @@ class Activity(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     task_id: Mapped[int | None] = mapped_column(ForeignKey('tasks.id', ondelete='SET NULL'))
     category_id: Mapped[int | None] = mapped_column(ForeignKey('categories.id', ondelete='SET NULL'))
+    learning_topic_id: Mapped[int | None] = mapped_column(
+        ForeignKey('learning_topics.id', name='fk_activities_learning_topic', ondelete='SET NULL'), index=True,
+    )
     started_at: Mapped[datetime | None] = mapped_column(UtcDateTime())
     ended_at: Mapped[datetime | None] = mapped_column(UtcDateTime())
     local_date: Mapped[date | None] = mapped_column(Date)

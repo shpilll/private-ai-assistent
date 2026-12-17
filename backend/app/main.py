@@ -21,6 +21,7 @@ from app.rag.providers import ProviderError
 from app.rag.wiring import open_providers
 from app.rag.routes import router as rag_router
 from app.activity.routes import router as activity_router
+from app.learning.routes import router as learning_router
 from app.scheduling.routes import router as scheduling_router
 
 from app.security import OwnerAuthMiddleware
@@ -60,6 +61,7 @@ app.include_router(approvals_router)
 app.include_router(chat_router)
 app.include_router(scheduling_router)
 app.include_router(activity_router)
+app.include_router(learning_router)
 app.include_router(planning_router)
 app.include_router(memory_router)
 
