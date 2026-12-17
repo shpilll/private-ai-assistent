@@ -34,6 +34,8 @@ from app.scheduling.service import ScheduleService
 READS = {
     "get_tasks", "get_task", "get_areas", "get_goals", "get_projects", "get_schedule", "get_availability",
     "get_daily_plan", "get_pending_proposals", "search_knowledge", "detect_schedule_conflicts", "get_memory",
+    "get_active_timer", "get_activities", "get_recorded_time", "get_learning_roadmaps",
+    "get_learning_topics", "get_learning_records", "get_learning_reviews",
 }
 
 

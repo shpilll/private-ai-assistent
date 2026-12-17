@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
+from app.activity.analytics import activity_summary
+from app.activity.service import ActivityService, activity_etag
 from app.agent.actions import ExactId
 from app.agent.limits import truncate_utf8
 from app.agent.tools import Search, Tool, ToolIssue
@@ -19,6 +21,8 @@ from app.db.records import RecordMissing
 from app.db.search import IndexStore
 from app.knowledge.schemas import ProgressStatus, TaskStatus, Title
 from app.knowledge.service import CoreService, acquire_core_lock, resource_etag
+from app.learning.schemas import EvidenceKind
+from app.learning.service import LearningService
 from app.memory.schemas import MemoryKind
 from app.memory.service import MemoryService
 from app.planning.schemas import RevisionNumber
@@ -36,6 +40,44 @@ class ReadArgs(BaseModel):
 class Page(ReadArgs):
     offset: int = Field(0, strict=True, ge=0, le=10_000)
     limit: int = Field(12, strict=True, ge=1, le=50)
+
+
+class TrackerTarget(Page):
+    id: ExactId | None = None
+
+    @model_validator(mode="after")
+    def detail_or_list(self):
+        if self.id is not None and self.model_fields_set != {"id"}:
+            raise ValueError("Supply the ID by itself for a detail read")
+        return self
+
+
+class Activities(TrackerTarget):
+    task_id: ExactId | None = None
+    category_id: ExactId | None = None
+
+
+class RecordedTime(ReadArgs):
+    start_date: LocalDate
+    end_date: LocalDate
+    task_id: ExactId | None = None
+    category_id: ExactId | None = None
+    topic_id: ExactId | None = None
+    limit: int = Field(12, strict=True, ge=1, le=50)
+
+
+class Topics(TrackerTarget):
+    roadmap_id: ExactId | None = None
+
+
+class LearningRecords(Page):
+    topic_id: ExactId | None = None
+    kind: EvidenceKind | None = None
+
+
+class LearningReviews(Page):
+    as_of: LocalDate | None = None
+    overdue_only: bool = Field(False, strict=True)
 
 
 class Tasks(Page):
@@ -114,6 +156,15 @@ def _fields(row, keys):
         value = getattr(row, key)
         result[key] = value.isoformat() if hasattr(value, "isoformat") else value
     return result
+
+
+_ACTIVITY_FIELDS = ("id", "task_id", "category_id", "learning_topic_id", "state", "source", "started_at",
+                    "ended_at", "local_date", "duration_seconds", "created_at", "version")
+_ROADMAP_FIELDS = ("id", "title", "category_id", "status", "version")
+_TOPIC_FIELDS = ("id", "title", "roadmap_id", "parent_id", "position", "status", "archived",
+                 "last_studied_on", "next_review_on", "review_task_id", "version")
+_LEARNING_RECORD_FIELDS = ("id", "topic_id", "kind", "local_date", "previous_status", "status",
+                           "next_review_on", "review_task_id", "created_at")
 
 
 _TASK_FIELDS = ("id", "title", "status", "source", "priority", "due_date", "due_at", "category_id", "goal_id", "project_id")
@@ -208,6 +259,97 @@ def _diagnostic(view):
     if view.code == "overlapping_events":
         data["event_ids"] = view.metadata["event_ids"]
     return {"code": view.code, **data}
+
+
+def _tracker_registry(engine, context, clean, now):
+    def active_timer(args, *, budget):
+        with Session(engine) as db:
+            row = ActivityService(db).active(context=context)
+            return _tagged(row, _ACTIVITY_FIELDS, activity_etag(row)) if row is not None else None
+
+    def activities(args, *, budget):
+        with Session(engine) as db:
+            service = ActivityService(db)
+            if args.id is not None:
+                row, tag = service.get(args.id, context=context)
+                return _tagged(row, _ACTIVITY_FIELDS, tag)
+            rows = service.list(context=context, offset=args.offset, limit=_limit(args, budget),
+                                task_id=args.task_id, category_id=args.category_id)
+            return [_tagged(row, _ACTIVITY_FIELDS, activity_etag(row)) for row in rows]
+
+    def recorded_time(args, *, budget):
+        with Session(engine) as db:
+            summary = activity_summary(db, **args.model_dump(exclude={"limit"}))
+        remaining = _limit(args, budget)
+        view = summary.model_dump(mode="json")
+        days = view["days"]
+        view["total_days"] = len(days)
+        view["days"] = days[:remaining]
+        remaining -= len(view["days"])
+        view["truncated"] = len(view["days"]) < len(days)
+        for group in view["groups"].values():
+            group["items"] = group["items"][:remaining]
+            remaining -= len(group["items"])
+            view["truncated"] |= len(group["items"]) < group["total_groups"]
+        return view
+
+    def learning_selection(get, list_, fields, *filters):
+        def execute(args, *, budget):
+            with Session(engine) as db:
+                service = LearningService(db)
+                if args.id is not None:
+                    row, tag = get(service, args.id, context=context)
+                    return _tagged(row, fields, tag)
+                kwargs = {key: getattr(args, key) for key in filters}
+                rows = list_(service, context=context, offset=args.offset, limit=_limit(args, budget), **kwargs)
+                return [_tagged(row, fields) for row in rows]
+        return execute
+
+    def learning_records(args, *, budget):
+        with Session(engine) as db:
+            rows = LearningService(db).list_records(context=context, topic_id=args.topic_id, kind=args.kind,
+                                                    offset=args.offset, limit=_limit(args, budget))
+            return [
+                {**_fields(row, _LEARNING_RECORD_FIELDS),
+                 **{key: truncate_utf8(clean(value), 240) for key in ("result", "gaps")
+                    if (value := getattr(row, key)) is not None}}
+                for row in rows
+            ]
+
+    def learning_reviews(args, *, budget):
+        with Session(engine) as db:
+            as_of = args.as_of
+            if as_of is None:
+                zone = _configured_zone(db, context) or ZoneInfo("UTC")
+                as_of = now.astimezone(zone).date()
+            rows = LearningService(db).list_due(context=context, as_of=as_of, overdue_only=args.overdue_only,
+                                                offset=args.offset, limit=_limit(args, budget))
+            return [
+                {**_tagged(row, _TOPIC_FIELDS), "as_of": as_of.isoformat(),
+                 "review_state": "unscheduled" if row.next_review_on is None else
+                 ("overdue" if row.next_review_on < as_of else "due")}
+                for row in rows
+            ]
+
+    return {
+        "get_active_timer": Tool("Read the running activity timer, or null when no timer is running.",
+                                 ReadArgs, active_timer),
+        "get_activities": Tool("Read an activity by ID or list recorded activities filtered by task or category.",
+                               Activities, activities),
+        "get_recorded_time": Tool("Summarize verified recorded seconds across 1–31 inclusive owner-local dates. "
+                                  "Null elapsed_seconds means no measured duration. Totals cover the whole period.",
+                                  RecordedTime, recorded_time),
+        "get_learning_roadmaps": Tool("Read one learning roadmap by ID or list unarchived roadmaps.", TrackerTarget,
+                                      learning_selection(LearningService.get_roadmap, LearningService.list_roadmaps,
+                                                         _ROADMAP_FIELDS)),
+        "get_learning_topics": Tool("Read a learning topic by ID or list unarchived topics, optionally by roadmap.",
+                                    Topics, learning_selection(LearningService.get_topic, LearningService.list_topics,
+                                                               _TOPIC_FIELDS, "roadmap_id")),
+        "get_learning_records": Tool("List historical learning evidence by topic or evidence kind, with short snippets.",
+                                     LearningRecords, learning_records),
+        "get_learning_reviews": Tool("List due, overdue and unscheduled reviews, optionally as of an exact local date. "
+                                      "Overdue-only reads exclude unscheduled topics.", LearningReviews, learning_reviews),
+    }
 
 
 def read_registry(engine, embeddings, context, clean, now):
@@ -350,6 +492,7 @@ def read_registry(engine, embeddings, context, clean, now):
                  "text": truncate_utf8(clean(hit["text"]), per_hit)} for hit in hits]
 
     return {
+        **_tracker_registry(engine, context, clean, now),
         "get_tasks": Tool("List tasks by status, exact title, effective area, direct goal/project or local due day. "
                           "An exact deadline takes precedence over a calendar due date.",
                           Tasks, tasks),
