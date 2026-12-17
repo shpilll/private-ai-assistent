@@ -7,18 +7,22 @@ from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, insert
+from sqlalchemy import create_engine, delete, func, insert, select
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.activity.models import Activity
 from app.activity.service import activity_etag
 from app.db.database import Base, database_url, make_engine
-from app.db.models import Document
+from app.db.models import Document, OperationAudit, Task
 from app.knowledge.service import strong_etag
-from app.learning.models import LearningTopic
+from app.learning.models import LearningRecord, LearningTopic
+from app.learning.schemas import LearningRecordInput, ReviewTaskInput
+from app.learning.service import LearningService
 from app.main import app
+from app.policy import Action, Origin, issue_scoped_context
 from http_helpers import owner_headers
 
 
@@ -233,6 +237,125 @@ class LearningTests(unittest.TestCase):
         self.assertFalse(restored['archived'])
 
 
+    def evidence_fixture(self):
+        category_id = self.request('POST', '/api/categories', 201, json={'title': 'Study'}).json()['id']
+        roadmap_id = self.request('POST', '/api/learning/roadmaps', 201, json={
+            'title': 'Roadmap', 'category_id': category_id, 'learning_goal': 'Practice', 'status': 'active',
+        }).json()['id']
+        topic = self.request('POST', '/api/learning/topics', 201, json={'title': 'Topic', 'roadmap_id': roadmap_id})
+        return f"/api/learning/topics/{topic.json()['id']}", {'If-Match': topic.headers['ETag']}
+
+    def test_explicit_evidence_history_and_backdated_status(self):
+        path, headers = self.evidence_fixture()
+        evidence = {'kind': 'study', 'local_date': '2026-02-01', 'status': 'needs_review',
+                    'result': 'Solved one', 'gaps': 'Second method', 'comment': 'On paper',
+                    'review_instructions': 'Redo from memory', 'next_review_on': '2026-02-05'}
+        note_id = self.request('POST', '/api/notes', 201, json={'title': 'Notes', 'body': 'Study'}).json()['id']
+        evidence['linked_note_ids'] = [note_id]
+        for extra in ({'origin': 'owner_http'}, {'linked_note_ids': [999]}, {'linked_note_ids': [note_id] * 51}):
+            self.request('POST', path + '/records', 422, headers=headers, json={**evidence, **extra})
+        first = self.request('POST', path + '/records', 201, headers=headers, json=evidence)
+        self.assertEqual(first.json()['previous_status'], 'not_started')
+        self.request('POST', path + '/records', 412, headers=headers, json=evidence)
+        second = self.request('POST', path + '/records', 201, headers={'If-Match': first.headers['ETag']},
+                              json={'kind': 'review', 'local_date': '2026-01-30', 'status': 'mastered'})
+        topic = self.request('GET', path).json()
+        self.assertEqual((topic['status'], topic['last_studied_on'], topic['next_review_on']),
+                         ('mastered', '2026-02-01', '2026-02-05'))
+        third = self.request('POST', path + '/records', 201, headers={'If-Match': second.headers['ETag']},
+                             json={**evidence, 'next_review_on': None})
+        unchanged_body = {**evidence, 'next_review_on': None}
+        unchanged_tag = {'If-Match': third.headers['ETag']}
+        repeated = self.request('POST', path + '/records', 201, headers=unchanged_tag, json=unchanged_body)
+        self.assertNotEqual(third.headers['ETag'], repeated.headers['ETag'])
+        self.request('POST', path + '/records', 412, headers=unchanged_tag, json=unchanged_body)
+        self.request('DELETE', f'/api/notes/{note_id}', 204)
+        self.assertNotEqual(second.headers['ETag'], third.headers['ETag'])
+        self.assertIsNone(self.request('GET', path).json()['next_review_on'])
+        records = self.request('GET', '/api/learning/records', params={'topic_id': topic['id']}).json()
+        self.assertEqual({row['id']: row for row in records}[first.json()['id']], first.json())
+        self.assertEqual(len(records), 4)
+
+    def test_review_task_concurrent_exact_version(self):
+        path, headers = self.evidence_fixture()
+        barrier = Barrier(2)
+        payload = {'title': 'Practice', 'due_date': '2026-02-01'}
+
+        def repeat():
+            barrier.wait(timeout=10)
+            return self.client.post(path + '/review-task', headers=headers, json=payload)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: repeat(), range(2)))
+        self.assertEqual(sorted(row.status_code for row in outcomes), [201, 412])
+        topic = self.request('GET', path)
+        current = {'If-Match': topic.headers['ETag']}
+        blocked = self.request('POST', path + '/review-task', 409, headers=current, json=payload)
+        self.assertEqual(blocked.json()['detail']['review_task_id'], topic.json()['review_task_id'])
+
+    def test_evidence_and_explicit_review_are_atomic(self):
+        path, headers = self.evidence_fixture()
+        body = {'kind': 'study', 'local_date': '2026-02-01', 'status': 'needs_review'}
+        self.request('POST', path + '/records', 401, headers={**headers, 'Authorization': 'Bearer unauthorized'},
+                     json=body)
+        self.request('POST', path + '/records', 422, headers=headers, json={**body, 'review_task': {'task_id': 999}})
+        self.assertEqual(self.request('GET', path).headers['ETag'], headers['If-Match'])
+        self.assertEqual(self.request('GET', '/api/learning/records').json(), [])
+        with patch.object(LearningService, '_audit', side_effect=RuntimeError('Forced append failure')):
+            self.request('POST', path + '/records', 500, headers=headers,
+                         json={**body, 'review_task': {'title': 'Rollback', 'due_date': '2026-02-06'}})
+        with Session(self.engine) as session:
+            self.assertEqual(session.scalar(select(func.count(Task.id))), 0)
+            self.assertEqual(session.scalar(select(func.count(OperationAudit.id))
+                                            .where(OperationAudit.object_type == 'task')), 0)
+        self.assertEqual(self.request('GET', path).headers['ETag'], headers['If-Match'])
+        record = self.request('POST', path + '/records', 201, headers=headers,
+                              json={**body, 'review_task': {'title': 'Repeat', 'due_date': '2026-02-06'}})
+        task_id = record.json()['review_task_id']
+        self.assertEqual(self.request('GET', f'/api/tasks/{task_id}').json()['due_date'], '2026-02-06')
+        self.request('POST', path + '/records', 409, headers={'If-Match': record.headers['ETag']},
+                     json={**body, 'status': 'mastered', 'review_task': {'task_id': task_id}})
+        self.request('PATCH', f'/api/tasks/{task_id}', json={'status': 'done'})
+        self.assertEqual(self.request('GET', path).headers['ETag'], record.headers['ETag'])
+        replacement = self.request('POST', path + '/review-task', 201, headers={'If-Match': record.headers['ETag']},
+                                   json={'title': 'Repeat again', 'due_date': '2026-02-07'})
+        self.assertNotEqual(replacement.json()['review_task_id'], task_id)
+        self.assertEqual(self.request('GET', '/api/learning/records').json(), [record.json()])
+
+    def test_granted_scoped_service_cannot_record_or_repeat(self):
+        path, headers = self.evidence_fixture()
+        topic_id = int(path.rsplit('/', 1)[1])
+        context = issue_scoped_context(origin=Origin.AGENT, actor='fixture',
+                                       allowed_actions={Action.TASK_CREATE}, allowed_area_ids={1})
+        with Session(self.engine) as session:
+            service = LearningService(session)
+            for operation, data in (
+                (service.apply_record, LearningRecordInput(kind='study', local_date='2026-02-01', status='mastered')),
+                (service.apply_review_task, ReviewTaskInput(title='Repeat', due_date='2026-02-06')),
+            ):
+                with self.assertRaises(HTTPException) as rejection:
+                    operation(topic_id, data, context=context, if_match=headers['If-Match'])
+                self.assertEqual(rejection.exception.status_code, 403)
+            session.commit()
+            self.assertEqual(session.scalar(select(func.count(LearningRecord.id))), 0)
+            self.assertEqual(session.scalar(select(func.count(Task.id))), 0)
+        self.assertEqual(self.request('GET', path).headers['ETag'], headers['If-Match'])
+
+    def test_review_due_includes_unscheduled_and_overdue_does_not(self):
+        for due in (None, '2026-02-01', '2026-01-31', '2026-02-02'):
+            path, headers = self.evidence_fixture()
+            self.request('POST', path + '/records', 201, headers=headers, json={
+                'kind': 'study', 'local_date': '2026-01-30', 'status': 'needs_review', 'next_review_on': due,
+            })
+        url = '/api/learning/reviews'
+        params = {'as_of': '2026-02-01'}
+        self.assertEqual([r['next_review_on'] for r in self.request('GET', url, params=params).json()],
+                         ['2026-01-31', '2026-02-01', None])
+        self.assertEqual([r['next_review_on'] for r in self.request('GET', url, params={
+            **params, 'overdue_only': True,
+        }).json()], ['2026-01-31'])
+
+
 class LearningMigrationTests(unittest.TestCase):
     def setUp(self):
         name = 'learning_migration_' + uuid4().hex
@@ -297,3 +420,30 @@ class LearningMigrationTests(unittest.TestCase):
             retained = dict(conn.exec_driver_sql('SELECT * FROM activities').mappings().one())
             self.assertEqual(retained.pop('learning_topic_id'), topic_id)
             self.assertEqual(retained, legacy)
+
+    def test_populated_evidence_downgrade_is_blocked(self):
+        command.upgrade(self.config, '0017_learning_tracker')
+        with self.engine.begin() as conn:
+            roadmap_id = conn.exec_driver_sql(
+                "INSERT INTO learning_roadmaps(title, learning_goal, status, created_at, updated_at) "
+                "VALUES ('Roadmap', 'Learn', 'active', now(), now()) RETURNING id"
+            ).scalar_one()
+            topic_id = conn.exec_driver_sql(
+                "INSERT INTO learning_topics(roadmap_id, title, position, status, created_at, updated_at, "
+                "linked_task_ids, linked_note_ids, linked_document_ids) "
+                "VALUES (%s, 'Topic', 0, 'not_started', now(), now(), '{}', '{}', '{}') RETURNING id",
+                (roadmap_id,),
+            ).scalar_one()
+        command.upgrade(self.config, '0018_learning_records')
+        with self.engine.begin() as conn:
+            evidence_id = conn.exec_driver_sql(
+                "INSERT INTO learning_records(topic_id, kind, local_date, previous_status, status, "
+                "linked_task_ids, linked_note_ids, linked_document_ids, created_at) "
+                "VALUES (%s, 'study', '2026-02-01', 'not_started', 'in_progress', '{}', '{}', '{}', now()) RETURNING id",
+                (topic_id,),
+            ).scalar_one()
+        with self.assertRaisesRegex(RuntimeError, 'restore a verified pre-upgrade backup'):
+            command.downgrade(self.config, '0017_learning_tracker')
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql('SELECT id FROM learning_records').scalar_one(), evidence_id)
+            self.assertEqual(conn.exec_driver_sql('SELECT id FROM learning_topics').scalar_one(), topic_id)

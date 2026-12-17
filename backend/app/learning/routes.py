@@ -8,7 +8,11 @@ from fastapi import APIRouter, Query, Response
 from app.activity.routes import Database, IfMatch, Owner
 from app.knowledge.schemas import LinkId
 from app.knowledge.service import resource_etag
-from app.learning.schemas import RoadmapInput, RoadmapPatch, RoadmapView, TopicInput, TopicPatch, TopicView
+from app.learning.schemas import (
+    EvidenceKind, LearningRecordInput, LearningRecordView, ReviewTaskInput, RoadmapInput, RoadmapPatch, RoadmapView,
+    TopicInput, TopicPatch, TopicView,
+)
+from app.scheduling.schemas import LocalDate
 from app.learning.service import LearningService
 
 
@@ -97,3 +101,38 @@ def archive_topic(record_id: LinkId, context: Owner, session: Database, if_match
     with _write(session) as service:
         service.apply_archive_topic(record_id, context=context, if_match=if_match)
     return Response(status_code=204)
+
+
+@router.get('/records')
+def list_records(context: Owner, session: Database, offset: Offset = 0, limit: Limit = 50,
+                 topic_id: LinkId | None = None, kind: EvidenceKind | None = None) -> list[LearningRecordView]:
+    rows = LearningService(session).list_records(
+        context=context, offset=offset, limit=limit, topic_id=topic_id, kind=kind,
+    )
+    return [LearningRecordView.model_validate(row) for row in rows]
+
+
+@router.get('/reviews')
+def list_reviews(context: Owner, session: Database, as_of: LocalDate | None = None, overdue_only: bool = False,
+                 offset: Offset = 0, limit: Limit = 50) -> list[TopicView]:
+    rows = LearningService(session).list_due(
+        context=context, as_of=as_of, overdue_only=overdue_only, offset=offset, limit=limit,
+    )
+    return [TopicView.model_validate(row) for row in rows]
+
+
+@router.post('/topics/{record_id}/records', status_code=201)
+def append_record(record_id: LinkId, data: LearningRecordInput, response: Response, context: Owner,
+                  session: Database, if_match: IfMatch) -> LearningRecordView:
+    with _write(session) as service:
+        record = service.apply_record(record_id, data, context=context, if_match=if_match)
+        _, response.headers['ETag'] = service.get_topic(record_id, context=context)
+        return LearningRecordView.model_validate(record)
+
+
+@router.post('/topics/{record_id}/review-task', status_code=201)
+def create_review_task(record_id: LinkId, data: ReviewTaskInput, response: Response, context: Owner,
+                       session: Database, if_match: IfMatch) -> TopicView:
+    with _write(session) as service:
+        topic = service.apply_review_task(record_id, data, context=context, if_match=if_match)
+        return _view(topic, response, TopicView)

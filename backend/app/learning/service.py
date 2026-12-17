@@ -1,18 +1,22 @@
 """Learning queries and owner writes within the caller's transaction."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.activity.models import Activity
 from app.db.models import Category, Document, Note, OperationAudit, Task
 from app.db.records import InvalidReference, RecordMissing
-from app.knowledge.service import acquire_core_lock, resolve_task_area, resource_etag
-from app.learning.models import LearningRoadmap, LearningTopic
-from app.learning.schemas import RoadmapInput, RoadmapPatch, TopicInput, TopicPatch
+from app.knowledge.service import CoreService, Operation, acquire_core_lock, resolve_task_area, resource_etag
+from app.learning.models import LearningRecord, LearningRoadmap, LearningTopic
+from app.learning.schemas import (
+    EvidenceKind, LearningRecordInput, ReviewTaskInput, RoadmapInput, RoadmapPatch, TopicInput, TopicPatch,
+)
 from app.policy import ExecutionContext, Origin
+from app.scheduling.models import SchedulingSettings
 
 
 LINK_MODELS = {'linked_task_ids': Task, 'linked_note_ids': Note, 'linked_document_ids': Document}
@@ -44,6 +48,96 @@ class LearningService:
         if roadmap_id is not None:
             query = query.where(LearningTopic.roadmap_id == roadmap_id)
         return self._list(query.order_by(LearningTopic.position, LearningTopic.id), context, offset, limit)
+
+    def list_records(self, *, context: ExecutionContext, topic_id: int | None = None,
+                     kind: EvidenceKind | None = None, offset: int = 0, limit: int = 50) -> list[LearningRecord]:
+        query = select(LearningRecord)
+        if topic_id is not None:
+            query = query.where(LearningRecord.topic_id == topic_id)
+        if kind is not None:
+            query = query.where(LearningRecord.kind == kind)
+        return self._list(query.order_by(LearningRecord.local_date.desc(), LearningRecord.id.desc()),
+                          context, offset, limit)
+
+    def list_due(self, *, context: ExecutionContext, as_of: date | None = None,
+                 overdue_only: bool = False, offset: int = 0, limit: int = 50) -> list[LearningTopic]:
+        _owner(context)
+        if as_of is None:
+            settings = self.session.get(SchedulingSettings, 1, populate_existing=True)
+            timezone = (settings.timezone if settings is not None else None) or 'UTC'
+            as_of = self.now().astimezone(ZoneInfo(timezone)).date()
+        review_date = LearningTopic.next_review_on
+        due = review_date < as_of if overdue_only else or_(
+            review_date <= as_of, and_(review_date.is_(None), LearningTopic.status == 'needs_review'),
+        )
+        query = (
+            select(LearningTopic)
+            .join(LearningRoadmap, LearningTopic.roadmap_id == LearningRoadmap.id)
+            .where(LearningRoadmap.status == 'active', LearningTopic.archived.is_(False), due)
+            .order_by(review_date.asc().nulls_last(), LearningTopic.id)
+        )
+        return self._list(query, context, offset, limit)
+
+    def apply_record(self, topic_id: int, data: LearningRecordInput, *, context: ExecutionContext,
+                     if_match: str | None) -> LearningRecord:
+        topic = self._for_change(LearningTopic, topic_id, context, if_match)
+        roadmap = self._reference(LearningRoadmap, topic.roadmap_id)
+        if topic.archived or roadmap.status == 'archived':
+            raise HTTPException(409, 'Restore the topic and roadmap before recording evidence')
+
+        values = data.model_dump(exclude={'review_task', 'next_review_on'})
+        self._validate_links(values, roadmap.category_id)
+        next_review_on = (
+            data.next_review_on if 'next_review_on' in data.model_fields_set else topic.next_review_on
+        )
+        review_task_id = None
+        if data.review_task is not None:
+            review_task_id = self._review_task(topic, roadmap, data.review_task, context)
+
+        now = self.now().astimezone(UTC)
+        record = LearningRecord(
+            **values, topic_id=topic.id, previous_status=topic.status, next_review_on=next_review_on,
+            review_task_id=review_task_id, created_at=now,
+        )
+        self.session.add(record)
+        topic.status = data.status
+        topic.last_studied_on = max(topic.last_studied_on or data.local_date, data.local_date)
+        topic.next_review_on = next_review_on
+        if review_task_id is not None:
+            topic.review_task_id = review_task_id
+        topic.version += 1
+        topic.updated_at = max(topic.updated_at, now)
+        return self._audit(record, 'append', context)
+
+    def apply_review_task(self, topic_id: int, data: ReviewTaskInput, *, context: ExecutionContext,
+                          if_match: str | None) -> LearningTopic:
+        topic = self._for_change(LearningTopic, topic_id, context, if_match)
+        roadmap = self._reference(LearningRoadmap, topic.roadmap_id)
+        task_id = self._review_task(topic, roadmap, data, context)
+        return self._update(topic, {'review_task_id': task_id}, 'review', context)
+
+    def _review_task(self, topic, roadmap, data, context):
+        area = self.session.get(Category, roadmap.category_id, populate_existing=True) if roadmap.category_id else None
+        if topic.archived or roadmap.status != 'active' or area is None or not area.active:
+            raise HTTPException(409, 'A review task requires an active roadmap, topic and area')
+        terminal = {'done', 'cancelled'}
+        if topic.review_task_id is not None:
+            current = self._reference(Task, topic.review_task_id)
+            if current.status not in terminal:
+                raise HTTPException(409, {
+                    'message': 'The topic already has an active review task', 'review_task_id': current.id,
+                })
+        if data.task_id is not None:
+            task = self._reference(Task, data.task_id)
+            if self._resolved_area_id(task) != area.id or task.status in terminal:
+                raise HTTPException(422, 'Select an open review task in the roadmap area')
+        else:
+            core = CoreService(self.session, Task)
+            command = core.prepare(Operation.CREATE, values={
+                'title': data.title, 'due_date': data.due_date, 'category_id': area.id,
+            })
+            task = core.apply(command, context)
+        return task.id
 
     def apply_create_roadmap(self, data: RoadmapInput, *, context: ExecutionContext) -> LearningRoadmap:
         _owner(context)
@@ -216,7 +310,9 @@ class LearningService:
 
     def _audit(self, row, operation, context):
         self.session.flush()
-        object_type = 'learning_topic' if isinstance(row, LearningTopic) else 'learning_roadmap'
+        object_type = {
+            LearningRecord: 'learning_record', LearningTopic: 'learning_topic', LearningRoadmap: 'learning_roadmap',
+        }[type(row)]
         self.session.add(OperationAudit(
             request_id=context.request_id, origin=context.origin.value, actor_class='owner',
             operation=f'{object_type}_{operation}', object_type=object_type, object_id=row.id, result='applied',

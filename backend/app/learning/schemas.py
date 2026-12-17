@@ -17,6 +17,10 @@ LinkIds = Annotated[list[Annotated[LinkId, Field(strict=True)]], Field(max_lengt
 RoadmapStatus = Literal['draft', 'active', 'archived']
 
 
+TopicStatus = Literal['not_started', 'in_progress', 'mastered', 'needs_review']
+EvidenceKind = Literal['study', 'review']
+
+
 class LearningPatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -87,10 +91,60 @@ class TopicView(LearningView):
     roadmap_id: int
     parent_id: int | None
     position: int
-    status: str
+    status: TopicStatus
     archived: bool
+    review_task_id: int | None
     last_studied_on: date | None
     next_review_on: date | None
     linked_task_ids: list[int]
     linked_note_ids: list[int]
     linked_document_ids: list[int]
+
+
+class ReviewTaskInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    task_id: Annotated[LinkId, Field(strict=True)] | None = None
+    title: Title | None = None
+    due_date: LocalDate | None = None
+
+    @model_validator(mode='after')
+    def require_existing_or_create(self):
+        if self.task_id is not None:
+            if self.model_fields_set != {'task_id'}:
+                raise ValueError('Provide only task_id when linking an existing task')
+        elif self.title is None or self.due_date is None or 'task_id' in self.model_fields_set:
+            raise ValueError('Provide task_id or both title and due_date')
+        return self
+
+
+class LearningEvidenceFields(BaseModel):
+    kind: EvidenceKind
+    local_date: LocalDate
+    result: Description | None = None
+    gaps: Description | None = None
+    comment: Description | None = None
+    review_instructions: Description | None = None
+    linked_task_ids: LinkIds = Field(default_factory=list)
+    linked_note_ids: LinkIds = Field(default_factory=list)
+    linked_document_ids: LinkIds = Field(default_factory=list)
+
+
+class LearningRecordInput(LearningEvidenceFields):
+    model_config = ConfigDict(extra='forbid')
+
+    status: TopicStatus
+    next_review_on: LocalDate | None = None
+    review_task: ReviewTaskInput | None = None
+
+
+class LearningRecordView(LearningEvidenceFields):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    topic_id: int
+    previous_status: TopicStatus
+    status: TopicStatus
+    next_review_on: date | None
+    review_task_id: int | None
+    created_at: datetime
