@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.actions import (
-    DIRECT_ACTIONS, DIRECT_COMMAND_ORIGIN, OWNER_PROPOSAL_ACTIONS, CommandAction,
+    DIRECT_ACTIONS, DIRECT_COMMAND_ORIGIN, OWNER_PROPOSAL_ACTIONS, TRACKER_ACTIONS, CommandAction,
     ObjectResult, ObjectType, ProposePlanRevision,
 )
 from app.agent.models import AgentCommandReceipt
@@ -54,7 +54,12 @@ class CommandReceipt(BaseModel):
 
 
 def _digest(request: CommandRequest) -> str:
-    actions = request.model_dump(mode='json', warnings='error')['actions']
+    # Preserve Phase 4 normalization. Tracker patches and evidence distinguish
+    # omitted fields from explicitly provided values, so hash their supplied fields.
+    actions = [
+        action.model_dump(mode='json', warnings='error', exclude_unset=action.operation in TRACKER_ACTIONS)
+        for action in request.actions
+    ]
     payload = json.dumps(actions, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
     return hashlib.sha256(payload.encode('ascii')).hexdigest()
 

@@ -60,11 +60,16 @@ class ActivityService:
         return list(self.session.scalars(query.execution_options(populate_existing=True)))
 
     def apply_create(self, data: ActivityInput, *, context: ExecutionContext) -> Activity:
+        row = self.check_create(data, context=context)
+        self.session.add(row)
+        return self._audit(row, 'activity_create', context)
+
+    def check_create(self, data, *, context):
         _owner(context)
         acquire_core_lock(self.session)
-        return self._record(data.task_id, data, context)
+        return self._prepare_record(data.task_id, data)
 
-    def _record(self, task_id: int | None, data: ActivityPatch, context: ExecutionContext) -> Activity:
+    def _prepare_record(self, task_id: int | None, data: ActivityPatch) -> Activity:
         task_id, category_id = self._links(task_id, data.category_id, topic_id=data.learning_topic_id, adding_topic=True)
         now = self._timestamp()
         timing = self._timing(data) if data.model_fields_set & TIMING_FIELDS else {}
@@ -72,8 +77,7 @@ class ActivityService:
                        outcome=data.outcome, comment=data.comment,
                        source='manual', state='recorded', created_at=now, updated_at=now, **timing)
         self._check_overlap(row)
-        self.session.add(row)
-        return self._audit(row, 'activity_create', context)
+        return row
 
     def active(self, *, context: ExecutionContext) -> Activity | None:
         _owner(context)
@@ -81,6 +85,11 @@ class ActivityService:
         return self.session.scalar(query.execution_options(populate_existing=True))
 
     def apply_start(self, data: TimerStart, *, context: ExecutionContext) -> Activity:
+        row = self.check_start(data, context=context)
+        self.session.add(row)
+        return self._audit(row, 'timer_start', context)
+
+    def check_start(self, data, *, context):
         _owner(context)
         acquire_core_lock(self.session)
         if self.active(context=context) is not None:
@@ -91,17 +100,23 @@ class ActivityService:
                        source='timer', state='running',
                        started_at=now.replace(microsecond=0), created_at=now, updated_at=now)
         self._check_overlap(row)
-        self.session.add(row)
-        return self._audit(row, 'timer_start', context)
+        return row
 
     def apply_stop(self, record_id: int, *, context: ExecutionContext) -> Activity:
+        row, now, end, duration = self.check_stop(record_id, context=context)
+        if row.state == 'recorded':
+            return row
+        row.state, row.ended_at, row.duration_seconds = 'recorded', end, duration
+        return self._changed(row, 'timer_stop', context, now=now)
+
+    def check_stop(self, record_id, *, context):
         _owner(context)
         acquire_core_lock(self.session)
         row, _ = self.get(record_id, context=context)
         if row.source != 'timer' or row.state == 'cancelled':
             raise HTTPException(409, 'Activity cannot be stopped as a timer')
         if row.state == 'recorded':
-            return row
+            return row, None, None, None
         now = self.now().astimezone(UTC)
         # The timer interval has whole-second bounds, but the early-stop guard uses the actual start instant.
         if (now - row.created_at).total_seconds() < 1:
@@ -110,19 +125,30 @@ class ActivityService:
         duration = int((end - row.started_at).total_seconds())
         if not 0 < duration <= MAX_DURATION:
             raise HTTPException(409, 'Timer duration is outside the supported range')
-        row.state, row.ended_at, row.duration_seconds = 'recorded', end, duration
-        with self.session.no_autoflush:
-            self._check_overlap(row)
-        return self._changed(row, 'timer_stop', context, now=now)
+        self._check_overlap(Activity(id=row.id, task_id=row.task_id, category_id=row.category_id,
+                                     started_at=row.started_at, ended_at=end))
+        return row, now, end, duration
 
     def apply_cancel_timer(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> Activity:
+        row = self.check_cancel_timer(record_id, context=context, if_match=if_match)
+        return self._cancel(row, context)
+
+    def check_cancel_timer(self, record_id, *, context, if_match):
         row = self._for_change(record_id, context, if_match)
         if row.source != 'timer' or row.state != 'running':
             raise HTTPException(409, 'Only a running timer can be cancelled here')
-        return self._cancel(row, context)
+        return row
 
     def apply_complete_task(self, task_id: int, data: CompletionActivityInput | None, *,
                             context: ExecutionContext, if_match: str | None) -> tuple[Task, Activity | None]:
+        command, activity = self.check_complete_task(task_id, data, context=context, if_match=if_match)
+        task = CoreService(self.session, Task).apply(command, context, if_match=if_match, require_if_match=True)
+        if activity is not None:
+            self.session.add(activity)
+            self._audit(activity, 'activity_create', context)
+        return task, activity
+
+    def check_complete_task(self, task_id, data, *, context, if_match):
         _owner(context)
         core = CoreService(self.session, Task)
         command = core.prepare(Operation.UPDATE, record_id=task_id, values={'status': 'done'})
@@ -131,12 +157,19 @@ class ActivityService:
             raise HTTPException(409, 'Task is already complete')
         if data is not None and data.task_id is not None and data.task_id != task_id:
             raise HTTPException(422, 'Activity must refer to the task being completed')
-        task = core.apply(command, context, if_match=if_match, require_if_match=True)
-        activity = self._record(task_id, data, context) if data is not None and data.model_fields_set else None
-        return task, activity
+        activity = self._prepare_record(task_id, data) if data is not None and data.model_fields_set else None
+        return command, activity
 
     def apply_update(self, record_id: int, data: ActivityPatch, *, context: ExecutionContext,
                      if_match: str | None) -> Activity:
+        row, changes = self.check_update(record_id, data, context=context, if_match=if_match)
+        if not changes:
+            return row
+        for key, value in changes.items():
+            setattr(row, key, value)
+        return self._changed(row, 'activity_update', context)
+
+    def check_update(self, record_id, data, *, context, if_match):
         row = self._for_change(record_id, context, if_match)
         if row.state != 'recorded':
             raise HTTPException(409, 'Only recorded activities can be corrected')
@@ -157,18 +190,18 @@ class ActivityService:
             else:
                 values['duration_seconds'] = data.duration_seconds
         changes = {key: value for key, value in values.items() if getattr(row, key) != value}
-        if not changes:
-            return row
-        for key, value in changes.items():
-            setattr(row, key, value)
         if changes.keys() & (TIMING_FIELDS | {'task_id', 'category_id'}):
-            with self.session.no_autoflush:
-                self._check_overlap(row)
-        return self._changed(row, 'activity_update', context)
+            fields = TIMING_FIELDS | {'id', 'task_id', 'category_id', 'day_start_at', 'day_end_at'}
+            candidate = {key: changes.get(key, getattr(row, key)) for key in fields}
+            self._check_overlap(Activity(**candidate))
+        return row, changes
 
     def apply_cancel(self, record_id: int, *, context: ExecutionContext, if_match: str | None) -> Activity:
-        row = self._for_change(record_id, context, if_match)
+        row = self.check_cancel(record_id, context=context, if_match=if_match)
         return self._cancel(row, context)
+
+    def check_cancel(self, record_id, *, context, if_match):
+        return self._for_change(record_id, context, if_match)
 
     def _cancel(self, row: Activity, context: ExecutionContext) -> Activity:
         row.state = 'cancelled'

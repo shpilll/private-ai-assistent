@@ -80,14 +80,8 @@ class LearningService:
 
     def apply_record(self, topic_id: int, data: LearningRecordInput, *, context: ExecutionContext,
                      if_match: str | None) -> LearningRecord:
-        topic = self._for_change(LearningTopic, topic_id, context, if_match)
-        roadmap = self._reference(LearningRoadmap, topic.roadmap_id)
-        if topic.archived or roadmap.status == 'archived':
-            raise HTTPException(409, 'Restore the topic and roadmap before recording evidence')
-
-        values = data.model_dump(exclude={'review_task', 'next_review_on', 'status'})
+        topic, roadmap, values = self._prepare_record(topic_id, data, context, if_match)
         status = data.status if data.status is not None else topic.status
-        self._validate_links(values, roadmap.category_id)
         next_review_on = (
             data.next_review_on if 'next_review_on' in data.model_fields_set else topic.next_review_on
         )
@@ -110,6 +104,27 @@ class LearningService:
         topic.updated_at = max(topic.updated_at, now)
         return self._audit(record, 'append', context)
 
+    def check_record(self, topic_id: int, data: LearningRecordInput, *, context: ExecutionContext,
+                     if_match: str | None) -> None:
+        topic, roadmap, _ = self._prepare_record(topic_id, data, context, if_match)
+        if data.review_task is not None:
+            self._check_review_task(topic, roadmap, data.review_task, context)
+
+    def _prepare_record(self, topic_id, data, context, if_match):
+        topic = self._for_change(LearningTopic, topic_id, context, if_match)
+        roadmap = self._reference(LearningRoadmap, topic.roadmap_id)
+        if topic.archived or roadmap.status == 'archived':
+            raise HTTPException(409, 'Restore the topic and roadmap before recording evidence')
+
+        values = data.model_dump(exclude={'review_task', 'next_review_on', 'status'})
+        self._validate_links(values, roadmap.category_id)
+        return topic, roadmap, values
+
+    def check_review_task(self, topic_id, data, *, context, if_match):
+        topic = self._for_change(LearningTopic, topic_id, context, if_match)
+        roadmap = self._reference(LearningRoadmap, topic.roadmap_id)
+        self._check_review_task(topic, roadmap, data, context)
+
     def apply_review_task(self, topic_id: int, data: ReviewTaskInput, *, context: ExecutionContext,
                           if_match: str | None) -> LearningTopic:
         topic = self._for_change(LearningTopic, topic_id, context, if_match)
@@ -118,6 +133,12 @@ class LearningService:
         return self._update(topic, {'review_task_id': task_id}, 'review', context)
 
     def _review_task(self, topic, roadmap, data, context):
+        task, command = self._check_review_task(topic, roadmap, data, context)
+        if command is not None:
+            task = CoreService(self.session, Task).apply(command, context)
+        return task.id
+
+    def _check_review_task(self, topic, roadmap, data, context):
         area = self.session.get(Category, roadmap.category_id, populate_existing=True) if roadmap.category_id else None
         if topic.archived or roadmap.status != 'active' or area is None or not area.active:
             raise HTTPException(409, 'A review task requires an active roadmap, topic and area')
@@ -132,22 +153,31 @@ class LearningService:
             task = self._reference(Task, data.task_id)
             if self._resolved_area_id(task) != area.id or task.status in terminal:
                 raise HTTPException(422, 'Select an open review task in the roadmap area')
-        else:
-            core = CoreService(self.session, Task)
-            command = core.prepare(Operation.CREATE, values={
-                'title': data.title, 'due_date': data.due_date, 'category_id': area.id,
-            })
-            task = core.apply(command, context)
-        return task.id
+            return task, None
+        core = CoreService(self.session, Task)
+        command = core.prepare(Operation.CREATE, values={
+            'title': data.title, 'due_date': data.due_date, 'category_id': area.id,
+        })
+        core.review_owner_command(command, context, if_match=None)
+        return None, command
 
     def apply_create_roadmap(self, data: RoadmapInput, *, context: ExecutionContext) -> LearningRoadmap:
+        values = self.check_create_roadmap(data, context=context)
+        return self._create(LearningRoadmap, values, context)
+
+    def check_create_roadmap(self, data, *, context):
         _owner(context)
         acquire_core_lock(self.session)
         self._reference(Category, data.category_id)
-        return self._create(LearningRoadmap, data.model_dump(), context)
+        values = data.model_dump()
+        return values
 
     def apply_update_roadmap(self, record_id: int, data: RoadmapPatch, *, context: ExecutionContext,
                              if_match: str | None) -> LearningRoadmap:
+        row, values = self.check_update_roadmap(record_id, data, context=context, if_match=if_match)
+        return self._update(row, values, 'update', context)
+
+    def check_update_roadmap(self, record_id, data, *, context, if_match):
         row = self._for_change(LearningRoadmap, record_id, context, if_match)
         values = data.model_dump(exclude_unset=True)
         if 'category_id' in values and values['category_id'] != row.category_id:
@@ -161,25 +191,37 @@ class LearningService:
                 self._validate_activity_areas(topic.id, category_id)
         if values.get('status') == 'archived':
             self._require_no_active_topics(LearningTopic.roadmap_id, row.id)
-        return self._update(row, values, 'update', context)
+        return row, values
 
     def apply_archive_roadmap(self, record_id: int, *, context: ExecutionContext,
                               if_match: str | None) -> LearningRoadmap:
-        row = self._for_change(LearningRoadmap, record_id, context, if_match)
-        self._require_no_active_topics(LearningTopic.roadmap_id, row.id)
+        row = self.check_archive_roadmap(record_id, context=context, if_match=if_match)
         return self._update(row, {'status': 'archived'}, 'archive', context)
 
+    def check_archive_roadmap(self, record_id, *, context, if_match):
+        row = self._for_change(LearningRoadmap, record_id, context, if_match)
+        self._require_no_active_topics(LearningTopic.roadmap_id, row.id)
+        return row
+
     def apply_create_topic(self, data: TopicInput, *, context: ExecutionContext) -> LearningTopic:
+        values = self.check_create_topic(data, context=context)
+        return self._create(LearningTopic, {**values, 'status': 'not_started'}, context)
+
+    def check_create_topic(self, data, *, context):
         _owner(context)
         acquire_core_lock(self.session)
         roadmap = self._reference(LearningRoadmap, data.roadmap_id)
         self._validate_hierarchy(None, roadmap, data.parent_id, active=True)
         values = data.model_dump()
         self._validate_links(values, roadmap.category_id)
-        return self._create(LearningTopic, {**values, 'status': 'not_started'}, context)
+        return values
 
     def apply_update_topic(self, record_id: int, data: TopicPatch, *, context: ExecutionContext,
                            if_match: str | None) -> LearningTopic:
+        row, values = self.check_update_topic(record_id, data, context=context, if_match=if_match)
+        return self._update(row, values, 'update', context)
+
+    def check_update_topic(self, record_id, data, *, context, if_match):
         row = self._for_change(LearningTopic, record_id, context, if_match)
         values = data.model_dump(exclude_unset=True)
         roadmap = self._reference(LearningRoadmap, values.get('roadmap_id', row.roadmap_id))
@@ -198,13 +240,17 @@ class LearningService:
             self._validate_links(values, roadmap.category_id)
         if moving:
             self._validate_activity_areas(row.id, roadmap.category_id)
-        return self._update(row, values, 'update', context)
+        return row, values
 
     def apply_archive_topic(self, record_id: int, *, context: ExecutionContext,
                             if_match: str | None) -> LearningTopic:
+        row = self.check_archive_topic(record_id, context=context, if_match=if_match)
+        return self._update(row, {'archived': True}, 'archive', context)
+
+    def check_archive_topic(self, record_id, *, context, if_match):
         row = self._for_change(LearningTopic, record_id, context, if_match)
         self._require_no_active_topics(LearningTopic.parent_id, row.id)
-        return self._update(row, {'archived': True}, 'archive', context)
+        return row
 
     def _get(self, model, record_id, context):
         _owner(context)

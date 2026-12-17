@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agent.actions import CommandAction
+from app.agent.actions import TRACKER_ACTIONS, CommandAction
 from app.agent.read_tools import _time_zone
 from app.agent.tools import Tool, ToolIssue
 from app.db.models import Category, Goal, Project, Task
@@ -134,7 +134,9 @@ def preview_tool(engine, context, now):
             for action in args.actions:
                 budget.remaining_timeout()
                 name = action.operation
-                if name in _CORE_OPERATIONS:
+                if name in TRACKER_ACTIONS:
+                    TRACKER_ACTIONS[name].check(db, action, context, now=lambda: now)
+                elif name in _CORE_OPERATIONS:
                     _core(db, context, action)
                 elif name in ("create_event", "update_event", "set_availability", "update_availability"):
                     _schedule(db, context, action)

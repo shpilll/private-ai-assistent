@@ -9,10 +9,16 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, WrapSerializer, model_validator
 from sqlalchemy.orm import Session
 
+from app.activity.models import Activity
+from app.activity.schemas import ActivityInput, ActivityPatch, CompletionActivityInput, TimerStart
+from app.activity.service import ActivityService, activity_etag
 from app.approvals.schemas import Reason
 from app.db.models import Goal, Project, Task
 from app.knowledge.schemas import GoalInput, GoalPatch, LinkId, ProjectInput, ProjectPatch, TaskInput, TaskPatch
-from app.knowledge.service import CoreService, Operation
+from app.knowledge.service import CoreService, Operation, resource_etag
+from app.learning.models import LearningTopic
+from app.learning.schemas import LearningRecordInput, ReviewTaskInput, RoadmapInput, RoadmapPatch, TopicInput, TopicPatch
+from app.learning.service import LearningService
 from app.memory.schemas import MemoryChanges, MemoryData, NoteChanges, NoteData
 from app.memory.service import MemoryService
 from app.planning.schemas import DraftReplacement, RevisionNumber
@@ -26,7 +32,10 @@ from app.scheduling.service import ScheduleService
 
 
 DIRECT_COMMAND_ORIGIN = Origin.OWNER_HTTP
-ObjectType = Literal['task', 'goal', 'project', 'event', 'availability', 'daily_plan', 'memory', 'note']
+ObjectType = Literal[
+    'task', 'goal', 'project', 'event', 'availability', 'daily_plan', 'memory', 'note',
+    'activity', 'learning_roadmap', 'learning_topic', 'learning_record',
+]
 ExactId = Annotated[LinkId, Field(strict=True)]
 ExactETag = Annotated[str, Field(min_length=66, max_length=66, pattern=r'^"[0-9a-f]{64}"$')]
 ReviewReason = Annotated[Reason, Field(min_length=1)]
@@ -225,10 +234,84 @@ class ProposePlanRevision(_TargetedAction):
         return self
 
 
+class CreateActivity(_Action):
+    operation: Literal['create_activity']
+    data: ActivityInput
+
+
+class UpdateActivity(_TargetedAction):
+    operation: Literal['update_activity']
+    data: ActivityPatch
+
+
+class CancelActivity(_TargetedAction):
+    operation: Literal['cancel_activity']
+
+
+class StartTimer(_Action):
+    operation: Literal['start_timer']
+    data: TimerStart
+
+
+class StopTimer(_Action):
+    operation: Literal['stop_timer']
+    target_id: ExactId
+
+
+class CancelTimer(_TargetedAction):
+    operation: Literal['cancel_timer']
+
+
+class CompleteTaskWithActivity(_TargetedAction):
+    operation: Literal['complete_task_with_activity']
+    data: CompletionActivityInput | None = None
+
+
+class CreateLearningRoadmap(_Action):
+    operation: Literal['create_learning_roadmap']
+    data: RoadmapInput
+
+
+class UpdateLearningRoadmap(_TargetedAction):
+    operation: Literal['update_learning_roadmap']
+    data: RoadmapPatch
+
+
+class ArchiveLearningRoadmap(_TargetedAction):
+    operation: Literal['archive_learning_roadmap']
+
+
+class CreateLearningTopic(_Action):
+    operation: Literal['create_learning_topic']
+    data: TopicInput
+
+
+class UpdateLearningTopic(_TargetedAction):
+    operation: Literal['update_learning_topic']
+    data: TopicPatch
+
+
+class ArchiveLearningTopic(_TargetedAction):
+    operation: Literal['archive_learning_topic']
+
+
+class RecordLearning(_TargetedAction):
+    operation: Literal['record_learning']
+    data: LearningRecordInput
+
+
+class CreateReviewTask(_TargetedAction):
+    operation: Literal['create_review_task']
+    data: ReviewTaskInput
+
+
 DirectAction = Annotated[
     CreateTask | UpdateTask | CompleteTask | CreateGoal | CreateProject | UpdateProject | CreateEvent | UpdateEvent
     | SetAvailability | UpdateAvailability | GenerateDailyPlan | UpdateDraftPlan
-    | SaveNote | UpdateNote | SaveMemory | UpdateMemory,
+    | SaveNote | UpdateNote | SaveMemory | UpdateMemory
+    | CreateActivity | UpdateActivity | CancelActivity | StartTimer | StopTimer | CancelTimer | CompleteTaskWithActivity
+    | CreateLearningRoadmap | UpdateLearningRoadmap | ArchiveLearningRoadmap
+    | CreateLearningTopic | UpdateLearningTopic | ArchiveLearningTopic | RecordLearning | CreateReviewTask,
     Field(discriminator='operation'),
 ]
 
@@ -246,12 +329,23 @@ OWNER_PROPOSAL_ACTIONS = MappingProxyType({
 })
 
 
+class RelatedObjectResult(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    object_type: Literal['activity', 'task', 'learning_topic']
+    object_id: int
+    version: int
+    etag: str
+
+
 class ObjectResult(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
     object_id: int
     version: int | None = None
     revision: int | None = None
+    etag: str | None = None
+    related: tuple[RelatedObjectResult, ...] | None = None
 
 
 def _core_create(session, action, context, *, model):
@@ -338,7 +432,85 @@ class DirectActionSpec:
     audited_by_domain: bool = False
 
 
+def _tracker_call(service_type, method, session, action, context, *, now=None):
+    service = service_type(session, now=now)
+    args = [action.target_id] if hasattr(action, 'target_id') else []
+    if hasattr(action, 'data'):
+        args.append(action.data)
+    kwargs = {'if_match': action.if_match} if isinstance(action, _TargetedAction) else {}
+    return method(service, *args, context=context, **kwargs)
+
+
+def _tracker_etag(row):
+    return activity_etag(row) if isinstance(row, Activity) else resource_etag(row)
+
+
+def _related(kind, row):
+    return RelatedObjectResult(object_type=kind, object_id=row.id, version=row.version, etag=_tracker_etag(row))
+
+
+def _tracker_apply(session, action, context, *, service_type, method):
+    row = _tracker_call(service_type, method, session, action, context)
+    related = []
+    if isinstance(action, CompleteTaskWithActivity):
+        row, activity = row
+        if activity is not None:
+            related.append(_related('activity', activity))
+    elif isinstance(action, RecordLearning):
+        related.append(_related('learning_topic', session.get(LearningTopic, row.topic_id)))
+        if row.review_task_id is not None:
+            related.append(_related('task', session.get(Task, row.review_task_id)))
+    elif isinstance(action, CreateReviewTask):
+        related.append(_related('task', session.get(Task, row.review_task_id)))
+    return (ObjectResult(object_id=row.id, version=getattr(row, 'version', None), etag=_tracker_etag(row),
+                         related=tuple(related) or None),)
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrackerActionSpec(DirectActionSpec):
+    check: Callable
+
+
+def _tracker_spec(schema, object_type, service_type, apply, check):
+    return TrackerActionSpec(schema, object_type, partial(_tracker_apply, service_type=service_type, method=apply),
+                             audited_by_domain=True, check=partial(_tracker_call, service_type, check))
+
+
+TRACKER_ACTIONS = MappingProxyType({
+    'create_activity': _tracker_spec(CreateActivity, 'activity', ActivityService,
+        ActivityService.apply_create, ActivityService.check_create),
+    'update_activity': _tracker_spec(UpdateActivity, 'activity', ActivityService,
+        ActivityService.apply_update, ActivityService.check_update),
+    'cancel_activity': _tracker_spec(CancelActivity, 'activity', ActivityService,
+        ActivityService.apply_cancel, ActivityService.check_cancel),
+    'start_timer': _tracker_spec(StartTimer, 'activity', ActivityService,
+        ActivityService.apply_start, ActivityService.check_start),
+    'stop_timer': _tracker_spec(StopTimer, 'activity', ActivityService,
+        ActivityService.apply_stop, ActivityService.check_stop),
+    'cancel_timer': _tracker_spec(CancelTimer, 'activity', ActivityService,
+        ActivityService.apply_cancel_timer, ActivityService.check_cancel_timer),
+    'complete_task_with_activity': _tracker_spec(CompleteTaskWithActivity, 'task', ActivityService,
+        ActivityService.apply_complete_task, ActivityService.check_complete_task),
+    'create_learning_roadmap': _tracker_spec(CreateLearningRoadmap, 'learning_roadmap', LearningService,
+        LearningService.apply_create_roadmap, LearningService.check_create_roadmap),
+    'update_learning_roadmap': _tracker_spec(UpdateLearningRoadmap, 'learning_roadmap', LearningService,
+        LearningService.apply_update_roadmap, LearningService.check_update_roadmap),
+    'archive_learning_roadmap': _tracker_spec(ArchiveLearningRoadmap, 'learning_roadmap', LearningService,
+        LearningService.apply_archive_roadmap, LearningService.check_archive_roadmap),
+    'create_learning_topic': _tracker_spec(CreateLearningTopic, 'learning_topic', LearningService,
+        LearningService.apply_create_topic, LearningService.check_create_topic),
+    'update_learning_topic': _tracker_spec(UpdateLearningTopic, 'learning_topic', LearningService,
+        LearningService.apply_update_topic, LearningService.check_update_topic),
+    'archive_learning_topic': _tracker_spec(ArchiveLearningTopic, 'learning_topic', LearningService,
+        LearningService.apply_archive_topic, LearningService.check_archive_topic),
+    'record_learning': _tracker_spec(RecordLearning, 'learning_record', LearningService,
+        LearningService.apply_record, LearningService.check_record),
+    'create_review_task': _tracker_spec(CreateReviewTask, 'learning_topic', LearningService,
+        LearningService.apply_review_task, LearningService.check_review_task),
+})
+
 DIRECT_ACTIONS = MappingProxyType({
+    **TRACKER_ACTIONS,
     'create_task': DirectActionSpec(CreateTask, 'task', partial(_core_create, model=Task), True),
     'update_task': DirectActionSpec(UpdateTask, 'task', partial(_core_update, model=Task), True),
     'complete_task': DirectActionSpec(CompleteTask, 'task', partial(_core_update, model=Task, complete=True), True),
