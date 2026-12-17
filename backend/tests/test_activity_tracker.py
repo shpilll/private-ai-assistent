@@ -166,3 +166,38 @@ class ActivityTests(unittest.TestCase):
             running = dict(source='timer', state='running', started_at=TIMED['started_at'],
                            created_at=TIMED['started_at'], updated_at=TIMED['started_at'])
             conn.execute(insert(Activity), [running, running])
+
+    def test_repeating_task_preserves_historical_area_but_explicit_conflict_is_rejected(self):
+        area_a = self.request('POST', '/api/categories', 201, json={'title': 'Original'}).json()['id']
+        area_b = self.request('POST', '/api/categories', 201, json={'title': 'New'}).json()['id']
+        task = self.request('POST', '/api/tasks', 201, json={'title': 'Task', 'category_id': area_a}).json()['id']
+        created = self.request('POST', PATH, 201, json={**DAY, 'task_id': task})
+        task_path = f'/api/tasks/{task}'
+        self.request('PATCH', task_path, headers={'If-Match': self.request('GET', task_path).headers['ETag']},
+                     json={'category_id': area_b})
+        path = f"{PATH}/{created.json()['id']}"
+        match = {'If-Match': created.headers['ETag']}
+        repeated = self.request('PATCH', path, headers=match, json={'task_id': task})
+        self.assertEqual((repeated.json()['task_id'], repeated.json()['category_id']), (task, area_a))
+        self.assertEqual(repeated.headers['ETag'], created.headers['ETag'])
+        self.request('PATCH', path, 422, headers=match, json={'task_id': task, 'category_id': area_a})
+
+    def test_reassignment_preserves_omitted_area_for_unclassified_task(self):
+        area_a = self.request('POST', '/api/categories', 201, json={'title': 'Fallback'}).json()['id']
+        area_b = self.request('POST', '/api/categories', 201, json={'title': 'Destination'}).json()['id']
+        original = self.request('POST', '/api/tasks', 201,
+                                json={'title': 'Original', 'category_id': area_a}).json()['id']
+        unclassified = self.request('POST', '/api/tasks', 201, json={'title': 'Unclassified'}).json()['id']
+        destination = self.request('POST', '/api/tasks', 201,
+                                   json={'title': 'Destination', 'category_id': area_b}).json()['id']
+        created = self.request('POST', PATH, 201, json={**DAY, 'task_id': original})
+        path = f"{PATH}/{created.json()['id']}"
+        moved = self.request('PATCH', path, headers={'If-Match': created.headers['ETag']},
+                             json={'task_id': unclassified})
+        self.assertEqual((moved.json()['task_id'], moved.json()['category_id']), (unclassified, area_a))
+        cleared = self.request('PATCH', path, headers={'If-Match': moved.headers['ETag']},
+                               json={'category_id': None})
+        self.assertEqual((cleared.json()['task_id'], cleared.json()['category_id']), (unclassified, None))
+        moved_again = self.request('PATCH', path, headers={'If-Match': cleared.headers['ETag']},
+                                   json={'task_id': destination})
+        self.assertEqual((moved_again.json()['task_id'], moved_again.json()['category_id']), (destination, area_b))

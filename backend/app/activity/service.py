@@ -64,12 +64,11 @@ class ActivityService:
         if row.state != 'recorded':
             raise HTTPException(409, 'Only recorded activities can be corrected')
         values = data.model_dump(exclude_unset=True, exclude=TIMING_FIELDS)
-        if values.keys() & {'task_id', 'category_id'}:
-            task_id = values.get('task_id', row.task_id)
-            # A reassigned task supplies its own default area.
-            existing_category = row.category_id if task_id == row.task_id or task_id is None else None
+        task_id = values.get('task_id', row.task_id)
+        if 'category_id' in values or task_id != row.task_id:
+            fallback = row.category_id if 'category_id' not in values else None
             values['task_id'], values['category_id'] = self._links(
-                task_id, values.get('category_id', existing_category),
+                task_id, values.get('category_id'), fallback_category_id=fallback,
             )
         if data.model_fields_set & TIMING_FIELDS:
             # Resubmitting the same report keeps its original calendar interpretation.
@@ -107,7 +106,8 @@ class ActivityService:
             raise HTTPException(409, 'Activity is cancelled')
         return row
 
-    def _links(self, task_id: int | None, category_id: int | None) -> tuple[int | None, int | None]:
+    def _links(self, task_id: int | None, category_id: int | None, *,
+               fallback_category_id: int | None = None) -> tuple[int | None, int | None]:
         if task_id is not None:
             task = self.session.get(Task, task_id, populate_existing=True)
             if task is None:
@@ -119,6 +119,8 @@ class ActivityService:
                 if category_id is not None and category_id != area.id:
                     raise HTTPException(422, 'Activity area conflicts with the task area')
                 category_id = area.id
+        if category_id is None:
+            category_id = fallback_category_id
         if category_id is not None and self.session.get(Category, category_id, populate_existing=True) is None:
             raise InvalidReference()
         return task_id, category_id
