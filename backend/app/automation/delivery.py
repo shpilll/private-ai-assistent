@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import re
+from time import monotonic
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.engine import Engine
@@ -59,11 +60,13 @@ def _claim(session: Session, now: datetime) -> tuple[DeliveryMessage, int] | Non
     return DeliveryMessage(row.id, row.key, row.kind, row.entity_type, row.entity_id, row.payload), row.attempts
 
 
-def deliver_one(engine: Engine, transport: Callable[[DeliveryMessage], None] | None, *, now: datetime) -> bool:
+def deliver_one(engine: Engine, transport: Callable[[DeliveryMessage], None] | None,
+                *, now: datetime, monotonic_clock: Callable[[], float] = monotonic) -> bool:
     """Attempt a send with a stable idempotency key and no open database transaction."""
     require_aware(now)
     if transport is None:
         return False
+    started_at = monotonic_clock()
 
     with Session(engine) as session, session.begin():
         claim = _claim(session, now)
@@ -71,10 +74,14 @@ def deliver_one(engine: Engine, transport: Callable[[DeliveryMessage], None] | N
         return False
     message, attempt = claim
 
+    available_at = None
     try:
         transport(message)
     except Exception:
         state = 'failed' if attempt == MAX_ATTEMPTS else 'pending'
+        if state == 'pending':
+            elapsed = timedelta(seconds=monotonic_clock() - started_at)
+            available_at = now + elapsed + retry_delay(attempt)
     else:
         state = 'done'
 
@@ -82,5 +89,5 @@ def deliver_one(engine: Engine, transport: Callable[[DeliveryMessage], None] | N
         session.execute(update(Notification).where(
             Notification.id == message.id, Notification.state == 'pending',
             Notification.attempts == attempt, Notification.lease_until == now + LEASE_DURATION,
-        ).values(state=state, lease_until=None, available_at=now + retry_delay(attempt) if state == 'pending' else None))
+        ).values(state=state, lease_until=None, available_at=available_at))
     return True

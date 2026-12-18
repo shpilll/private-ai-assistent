@@ -234,3 +234,35 @@ class AutomationTests(unittest.TestCase):
         paged = self.client.get('/api/notifications', params={'before_id': records[0]['id'], 'limit': 1})
         self.assertEqual(paged.json(), records[1:])
         self.assertEqual(self.client.get('/api/notifications?limit=201').status_code, 422)
+
+    def test_retry_backoff_starts_when_slow_callback_fails(self):
+        from app.automation.delivery import deliver_one, enqueue_notification
+        from app.automation.models import AutomationJob, Notification
+        from app.automation.queue import enqueue_job, run_one
+
+        with Session(self.engine) as session, session.begin():
+            job = enqueue_job(session, kind='morning', key='slow-job', due_at=NOW, expires_at=TTL, payload={})
+            notification = enqueue_notification(session, kind='morning', key='slow-notification', entity_type=None,
+                                                entity_id=None, payload={}, expires_at=TTL)
+            job_id, notification_id = job.id, notification.id
+
+        ticks = [0.0]
+
+        def fail(*args):
+            ticks[0] += 180
+            raise ValueError('slow failure')
+
+        def clock():
+            return ticks[0]
+
+        self.assertTrue(run_one(self.engine, {'morning': fail}, now=NOW, monotonic_clock=clock))
+        self.assertTrue(deliver_one(self.engine, fail, now=NOW, monotonic_clock=clock))
+        with Session(self.engine) as session:
+            expected_retry = NOW + timedelta(minutes=4)
+            self.assertEqual(session.get(AutomationJob, job_id).available_at, expected_retry)
+            self.assertEqual(session.get(Notification, notification_id).available_at, expected_retry)
+        early = NOW + timedelta(minutes=3, seconds=59)
+        self.assertFalse(run_one(self.engine, {'morning': fail}, now=early, monotonic_clock=clock))
+        self.assertFalse(deliver_one(self.engine, fail, now=early, monotonic_clock=clock))
+        self.assertTrue(run_one(self.engine, {'morning': lambda *_: None}, now=expected_retry, monotonic_clock=clock))
+        self.assertTrue(deliver_one(self.engine, lambda _: None, now=expected_retry, monotonic_clock=clock))

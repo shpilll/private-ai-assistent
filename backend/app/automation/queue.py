@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
+from time import monotonic
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -49,9 +50,10 @@ def _skip_expired(session: Session, now: datetime) -> bool:
 
 
 def run_one(engine: Engine, handlers: Mapping[str, Callable[[Session, AutomationJob], bool | None]],
-            *, now: datetime) -> bool:
+            *, now: datetime, monotonic_clock: Callable[[], float] = monotonic) -> bool:
     """Process one due job. A handler can return False to record a deliberate skip."""
     require_aware(now)
+    started_at = monotonic_clock()
     with Session(engine) as session, session.begin():
         skipped = _skip_expired(session, now)
         row = session.scalar(select(AutomationJob).where(
@@ -73,7 +75,8 @@ def run_one(engine: Engine, handlers: Mapping[str, Callable[[Session, Automation
             if row.attempts == MAX_ATTEMPTS:
                 row.state = 'failed'
             else:
-                row.available_at = now + retry_delay(row.attempts)
+                elapsed = timedelta(seconds=monotonic_clock() - started_at)
+                row.available_at = now + elapsed + retry_delay(row.attempts)
         else:
             row.state = 'skipped' if outcome is False else 'done'
         return True
