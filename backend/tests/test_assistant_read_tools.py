@@ -36,6 +36,7 @@ READS = {
     "get_daily_plan", "get_pending_proposals", "search_knowledge", "detect_schedule_conflicts", "get_memory",
     "get_active_timer", "get_activities", "get_recorded_time", "get_learning_roadmaps",
     "get_learning_topics", "get_learning_records", "get_learning_reviews",
+    "get_analytics_report",
 }
 
 
@@ -155,6 +156,20 @@ class AssistantReadTests(unittest.TestCase):
         self.assertIn("2032-01-02", self.provider.requests[0][0][0]["content"])
         self.assertIn("Asia/Novosibirsk", self.provider.requests[0][0][0]["content"])
         self.assertEqual(self.states(), [0] * 6)
+
+    def test_query_analytics_returns_facts_without_private_text_or_writes(self):
+        with Session(self.engine) as db, db.begin():
+            db.add(Task(title="Private analytics example"))
+        before = self.states()
+        result = self.turn("query", calls(("get_analytics_report", {
+            "start_date": "2032-01-01", "end_date": "2032-01-01",
+        })), {"content": "Summary"})
+        self.assertEqual(result["status"], "answer")
+        tool_message, = [message for message in self.provider.requests[1][0] if message["role"] == "tool"]
+        self.assertIn('"completed_in_period":0', tool_message["content"].replace(" ", ""))
+        self.assertIn('"elapsed_seconds":null', tool_message["content"].replace(" ", ""))
+        self.assertNotIn("Private analytics example", tool_message["content"])
+        self.assertEqual(self.states(), before)
 
     def test_malformed_preview_and_read_do_not_echo_model_data(self):
         for call, status in [

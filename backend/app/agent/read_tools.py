@@ -15,6 +15,7 @@ from app.activity.service import ActivityService, activity_etag
 from app.agent.actions import ExactId
 from app.agent.limits import truncate_utf8
 from app.agent.tools import Search, Tool, ToolIssue
+from app.analytics.service import build_report
 from app.approvals.service import ProposalService
 from app.db.models import Category, Goal, Project, Task
 from app.db.records import RecordMissing
@@ -55,6 +56,11 @@ class TrackerTarget(Page):
 class Activities(TrackerTarget):
     task_id: ExactId | None = None
     category_id: ExactId | None = None
+
+
+class AnalyticsRange(ReadArgs):
+    start_date: LocalDate
+    end_date: LocalDate
 
 
 class RecordedTime(ReadArgs):
@@ -355,6 +361,17 @@ def _tracker_registry(engine, context, clean, now):
 def read_registry(engine, embeddings, context, clean, now):
     index = IndexStore(engine)
 
+    def analytics(args, *, budget):
+        with Session(engine) as db:
+            data = build_report(db, start_date=args.start_date, end_date=args.end_date, now=now)
+        result = {key: data[key] for key in ('start_date', 'end_date', 'timezone', 'tasks', 'deadlines',
+                                             'learning', 'productivity')}
+        result['activity'] = {key: data['activity'][key] for key in (
+            'elapsed_seconds', 'record_count', 'unknown_duration_count',
+        )}
+        result['plan'] = {key: data['plan'][key] for key in ('planned_tasks', 'completed_tasks', 'unknown_tasks')}
+        return result
+
     def listing(model, keys, filters, *, etag=False):
         def execute(args, *, budget):
             limit = _limit(args, budget)
@@ -493,6 +510,9 @@ def read_registry(engine, embeddings, context, clean, now):
 
     return {
         **_tracker_registry(engine, context, clean, now),
+        "get_analytics_report": Tool("Read factual analytics over 1–31 inclusive owner-local dates. "
+                                     "A null score means no configured formula or insufficient data.",
+                                     AnalyticsRange, analytics),
         "get_tasks": Tool("List tasks by status, exact title, effective area, direct goal/project or local due day. "
                           "An exact deadline takes precedence over a calendar due date.",
                           Tasks, tasks),

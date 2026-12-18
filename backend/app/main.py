@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.context import ContextStore
 from app.agent.limits import AgentLimits
+from app.analytics.routes import router as analytics_router
 from app.db.database import make_engine, vector_installed
 from app.agent.routes import router as agent_router
 from app.approvals.routes import router as approvals_router
@@ -62,6 +63,7 @@ app.include_router(approvals_router)
 app.include_router(chat_router)
 app.include_router(scheduling_router)
 app.include_router(activity_router)
+app.include_router(analytics_router)
 app.include_router(automation_router)
 app.include_router(learning_router)
 app.include_router(planning_router)
