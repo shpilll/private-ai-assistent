@@ -1,9 +1,9 @@
 """Validated settings and allowlisted owner-facing projections."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
 
 
 ClockTime = Annotated[str, Field(pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')]
@@ -70,3 +70,13 @@ class NotificationView(WorkView):
     entity_type: str | None
     entity_id: int | None
     created_at: datetime
+
+
+class ReportView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    kind: Literal['evening', 'weekly']
+    local_date: date
+    created_at: datetime
+    report: dict[str, JsonValue]

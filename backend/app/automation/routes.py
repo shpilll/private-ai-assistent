@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Requ
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.automation.models import AutomationJob, Notification
-from app.automation.schemas import AutomationConfig, JobView, NotificationView, SettingsView
+from app.automation.models import AutomationJob, AutomationReport, Notification
+from app.automation.schemas import AutomationConfig, JobView, NotificationView, ReportView, SettingsView
 from app.automation.service import get_settings_view, replace_settings
 from app.knowledge.routes import session_for_request
 from app.security import owner_execution
@@ -58,6 +58,11 @@ def jobs(session: Database, limit: Limit = 50, before_id: Before = None) -> list
 @router.get('/automation/jobs/{record_id}')
 def job(record_id: RecordId, session: Database) -> JobView:
     return _detail(session, AutomationJob, record_id)
+
+
+@router.get('/automation/reports/{record_id}')
+def stored_report(record_id: RecordId, session: Database) -> ReportView:
+    return _detail(session, AutomationReport, record_id)
 
 
 @router.get('/notifications')

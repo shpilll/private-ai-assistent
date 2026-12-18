@@ -22,7 +22,7 @@ from app.planning.schemas import (
     ActiveBase, CapturedContext, CurrentTaskStatus, DraftMode, DraftReplacement, PlanConflicts, PlanDependencies,
     PlanProposalSnapshot, PlanView, RevisionSummary,
 )
-from app.policy import ExecutionContext, Origin
+from app.policy import ExecutionContext, Origin, ScheduledPlanGrant, has_scheduled_plan_grant
 from app.scheduling.schemas import CalendarDay, Diagnostic
 from app.scheduling.service import ScheduleService
 
@@ -67,6 +67,18 @@ class _PlanInputs:
     ambiguous_tasks: set[int]
     dependencies: PlanDependencies
 
+    def material_digest(self) -> str:
+        return _digest([
+            self.calendar.settings.model_dump(mode='json', exclude={'version'}),
+            self.calendar.window.model_dump(mode='json'),
+            [entry.model_dump(mode='json') for entry in self.calendar.free],
+            [entry.model_dump(mode='json') for entry in self.calendar.unknown],
+            sorted({(event.start_at.isoformat(), event.end_at.isoformat() if event.end_at is not None else '')
+                    for event in self.calendar.events}),
+            [task.model_dump(mode='json', exclude={'title'}) for task in self.tasks.values()],
+            sorted(self.ambiguous_tasks),
+        ])
+
 
 class PlanService:
     def __init__(self, session: Session):
@@ -82,12 +94,65 @@ class PlanService:
         base_active = base.revision if base is not None and base.status == 'active' else None
         if require_active and base_active is None:
             raise RecordMissing()
+        return self._create_draft(local_date, base, items, now)
+
+    def _create_draft(self, local_date: date, base: ActiveBase | None, items: DraftReplacement | None,
+                      now: datetime | None) -> tuple[PlanView, str]:
+        base_active = base.revision if base is not None and base.status == 'active' else None
         latest = self.session.scalar(select(func.max(DailyPlan.revision)).where(DailyPlan.local_date == local_date))
         row = DailyPlan(local_date=local_date, revision=(latest or 0) + 1, base_active_revision=base_active)
-        self._set_draft_content(row, context, base, items, now)
+        self._set_draft_content(row, base, items, now)
         self.session.add(row)
         self.session.flush()
         return self._view(row)
+
+    def generate_scheduled_morning(self, local_date: date, *, context: ExecutionContext,
+                                   now: datetime) -> PlanView | None:
+        if not has_scheduled_plan_grant(context, ScheduledPlanGrant.DRAFT, local_date):
+            raise HTTPException(403, 'Scheduled morning grant required')
+        self._lock()
+        exists = self.session.scalar(select(DailyPlan.id).where(
+            DailyPlan.local_date == local_date, DailyPlan.status.in_(('draft', 'active')),
+        ).limit(1))
+        if exists is not None:
+            return None
+        view, _ = self._create_draft(local_date, self._base(local_date), None, now)
+        return view
+
+    def adaptation_fingerprint(self, local_date: date) -> str | None:
+        """Check active-plan conflicts without running the planner."""
+        self._lock(shared=True)
+        base = self._base(local_date)
+        if base is None or base.status != 'active':
+            return None
+        row = self._by_id(base.id)
+        content = DraftContent.model_validate(row.content)
+        captured = self._captured(row)
+        inputs = self._inputs(local_date, {item.task_id for item in content.items}, mode=captured.mode)
+        material = inputs.material_digest()
+        if material == captured.material_digest:
+            return None
+        # Older plans have exact dependency hashes but no material projection.
+        # Use the same conflict detection as the owner's plan view for those revisions.
+        if not any(self._conflict_diagnostics(inputs, captured, content)):
+            return None
+        return _digest([base.id, base.version, material])
+
+    def prepare_scheduled_adaptation(self, local_date: date, *, context: ExecutionContext, fingerprint: str,
+                                     now: datetime) -> PlanProposalSnapshot | None:
+        if not has_scheduled_plan_grant(context, ScheduledPlanGrant.ADAPT, local_date):
+            raise HTTPException(403, 'Scheduled adaptation grant required')
+        self._lock()
+        try:
+            current = self.adaptation_fingerprint(local_date)
+        except HTTPException as error:
+            if error.status_code not in (409, 422):
+                raise
+            return None
+        if current != fingerprint:
+            return None
+        view, tag = self._create_draft(local_date, self._base(local_date), None, now)
+        return self._proposal_snapshot(self._by_id(view.id), if_match=tag)
 
     def replace_draft(self, local_date: date, revision: int, data: DraftReplacement, *, context: ExecutionContext,
                       if_match: str | None, now: datetime | None = None,
@@ -96,7 +161,7 @@ class PlanService:
         _owner(context)
         self._lock()
         row, base = self._checked_draft(local_date, revision, if_match, plan_id)
-        self._set_draft_content(row, context, base, data, now)
+        self._set_draft_content(row, base, data, now)
         row.version += 1
         self.session.flush()
         return self._view(row)
@@ -144,7 +209,7 @@ class PlanService:
         content = DraftContent.model_validate(row.content)
         captured = self._captured(row)
         try:
-            current = self._inputs(local_date, context, {item.task_id for item in content.items}, mode=captured.mode,
+            current = self._inputs(local_date, {item.task_id for item in content.items}, mode=captured.mode,
                                    diagnostic_limit=diagnostic_limit)
         except HTTPException as error:
             if error.status_code not in (409, 422):
@@ -213,10 +278,9 @@ class PlanService:
             if ((local_date is not None and row.local_date != local_date)
                     or (revision is not None and row.revision != revision)):
                 raise RecordMissing()
-        return self._proposal_snapshot(row, context, if_match=if_match)
+        return self._proposal_snapshot(row, if_match=if_match)
 
-    def _proposal_snapshot(self, row: DailyPlan, context: ExecutionContext, *,
-                           if_match: str | None) -> PlanProposalSnapshot:
+    def _proposal_snapshot(self, row: DailyPlan, *, if_match: str | None) -> PlanProposalSnapshot:
         self._require_draft(row)
         if if_match is None:
             raise HTTPException(428, 'Supply the current strong ETag in If-Match')
@@ -224,11 +288,11 @@ class PlanService:
         base = self._base(row.local_date)
         self._require_base(captured.active_base, base)
         view, tag = self._view(row)
-        settings, _ = self.schedule.get_settings(context=context)
+        settings = self.schedule._settings_view()
         if settings != captured.dependencies.settings:
             raise _problem(409, 'plan_inputs_changed', 'Review the draft after scheduling settings change',
                            diagnostics=(Diagnostic(code='settings_changed', message='Scheduling settings changed'),))
-        current = self._inputs(row.local_date, context, {item.task_id for item in view.items}, mode=captured.mode)
+        current = self._inputs(row.local_date, {item.task_id for item in view.items}, mode=captured.mode)
         changes = self._dependency_changes(captured.dependencies, current.dependencies)
         if changes:
             raise _problem(409, 'plan_inputs_changed', 'Review the draft after planning inputs change',
@@ -239,14 +303,14 @@ class PlanService:
             dependency_digest=_digest(current.dependencies.model_dump(mode='json')), active_base=base,
         )
 
-    def _set_draft_content(self, row: DailyPlan, context: ExecutionContext, base: ActiveBase | None,
+    def _set_draft_content(self, row: DailyPlan, base: ActiveBase | None,
                            items: DraftReplacement | None, now: datetime | None) -> None:
         if items is not None and not isinstance(items, DraftReplacement):
             raise TypeError('Use a validated DraftReplacement')
         clock = datetime.now(UTC) if now is None else utc_clock(now)
         mode: DraftMode = 'automatic' if items is None else 'manual'
         requested = {entry.task_id for entry in items.items} if items is not None else set()
-        inputs = self._inputs(row.local_date, context, requested, mode=mode)
+        inputs = self._inputs(row.local_date, requested, mode=mode)
         missing = sorted(requested - inputs.tasks.keys())
         if missing:
             raise _problem(422, 'unknown_plan_task', 'Each plan item must reference an existing task',
@@ -273,12 +337,12 @@ class PlanService:
         row.timezone = content.timezone
         row.content = content.model_dump(mode='json')
         row.captured_context = CapturedContext(
-            mode=mode, dependencies=inputs.dependencies, active_base=base,
+            mode=mode, dependencies=inputs.dependencies, active_base=base, material_digest=inputs.material_digest(),
         ).model_dump(mode='json')
 
-    def _inputs(self, local_date: date, context: ExecutionContext, selected: set[int], *,
+    def _inputs(self, local_date: date, selected: set[int], *,
                 mode: DraftMode, diagnostic_limit: int | None = None) -> _PlanInputs:
-        calendar = self.schedule.calendar_day(local_date, context=context, diagnostic_limit=diagnostic_limit)
+        calendar = self.schedule._calendar_days(local_date, local_date, diagnostic_limit=diagnostic_limit)[0]
         zone = ZoneInfo(calendar.timezone)
         history = (select(TaskStatusHistory.task_id, func.max(TaskStatusHistory.changed_at).label('completed_at'))
                    .where(TaskStatusHistory.to_status == 'done').group_by(TaskStatusHistory.task_id).subquery())

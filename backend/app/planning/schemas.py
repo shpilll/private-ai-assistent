@@ -113,6 +113,7 @@ class CapturedContext(BaseModel):
     mode: DraftMode
     dependencies: PlanDependencies
     active_base: ActiveBase | None
+    material_digest: str | None = None
 
 
 class PlanProposalSnapshot(BaseModel):

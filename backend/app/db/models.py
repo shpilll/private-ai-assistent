@@ -133,6 +133,8 @@ class Proposal(Base):
     __tablename__ = "proposals"
     __table_args__ = (
         CheckConstraint("(operation IN ('plan_activate','owner_action') AND origin = 'owner_http') OR "
+                        "(operation = 'plan_activate' AND origin = 'scheduled' AND actor = 'plan_worker' AND "
+                        "allowed_actions = '[\"plan_adapt\"]'::jsonb AND allowed_area_ids = '[]'::jsonb) OR "
                         "(operation IN ('task_create','task_update','task_delete') AND origin IN ('agent','scheduled'))",
                         name="proposal_origin"),
         CheckConstraint("operation IN ('task_create','task_update','task_delete','plan_activate','owner_action')",

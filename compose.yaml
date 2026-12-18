@@ -63,5 +63,17 @@ services:
       api:
         condition: service_healthy
 
+  automation:
+    image: ${COMPOSE_PROJECT_NAME}-api:latest
+    pull_policy: never
+    profiles: ["automation"]
+    environment:
+      <<: *database
+      POSTGRES_HOST: db
+    command: ["python", "-m", "app.automation.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   postgres_data:

@@ -1,8 +1,8 @@
 """Durable automation settings, internal work, and notification inbox."""
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import CheckConstraint, DateTime, Index, String, text
+from sqlalchemy import CheckConstraint, DateTime, Index, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -71,3 +71,18 @@ class Notification(Base):
     payload: Mapped[dict] = mapped_column(JSONB)
     state: Mapped[str] = mapped_column(String(16), default='pending')
     attempts: Mapped[int] = mapped_column(default=0)
+
+
+class AutomationReport(Base):
+    __tablename__ = 'automation_reports'
+    __table_args__ = (
+        CheckConstraint("kind IN ('evening', 'weekly')", name='automation_reports_kind'),
+        CheckConstraint("jsonb_typeof(report) = 'object'", name='automation_reports_object'),
+        UniqueConstraint('kind', 'local_date', name='automation_reports_occurrence'),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    local_date: Mapped[date]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    report: Mapped[dict] = mapped_column(JSONB)

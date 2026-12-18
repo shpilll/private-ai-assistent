@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import InitVar, dataclass, field
+from datetime import date
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
@@ -18,6 +19,11 @@ class Action(StrEnum):
     PLAN_ACTIVATE = "plan_activate"
 
 
+class ScheduledPlanGrant(StrEnum):
+    DRAFT = "plan_draft"
+    ADAPT = "plan_adapt"
+
+
 class Outcome(StrEnum):
     ALLOW = "allow"
     REQUIRE_APPROVAL = "require_approval"
@@ -32,6 +38,7 @@ class Origin(StrEnum):
 
 
 _TASK_ACTIONS = frozenset({Action.TASK_CREATE, Action.TASK_UPDATE, Action.TASK_DELETE})
+SCHEDULED_PLAN_ACTOR = "plan_worker"
 _CONTEXT_ISSUER = object()
 
 
@@ -47,10 +54,11 @@ class ExecutionContext:
     request_id: UUID
     origin: Origin
     actor: str
-    allowed_actions: frozenset[Action]
+    allowed_actions: frozenset[Action | ScheduledPlanGrant]
     allowed_area_ids: frozenset[int]
     _issuer: InitVar[object]
     _approval: "_Approval | None" = field(default=None, repr=False)
+    _planning_day: date | None = field(default=None, repr=False)
 
     def __post_init__(self, _issuer: object) -> None:
         if _issuer is not _CONTEXT_ISSUER:
@@ -93,6 +101,21 @@ def issue_scoped_context(
     if request_id is not None and not isinstance(request_id, UUID):
         raise ValueError("Request ID must be a UUID")
     return ExecutionContext(request_id or uuid4(), origin, actor, actions, area_ids, _CONTEXT_ISSUER)
+
+
+def _issue_scheduled_plan_context(grant: ScheduledPlanGrant, local_date: date, *, request_id: UUID) -> ExecutionContext:
+    """Issue a worker capability for one operation and local day."""
+    if not isinstance(grant, ScheduledPlanGrant) or type(local_date) is not date or not isinstance(request_id, UUID):
+        raise ValueError("A scheduled planning grant needs an operation, local day, and request ID")
+    return ExecutionContext(request_id, Origin.SCHEDULED, SCHEDULED_PLAN_ACTOR, frozenset({grant}), frozenset(),
+                            _CONTEXT_ISSUER, _planning_day=local_date)
+
+
+def has_scheduled_plan_grant(context: ExecutionContext, grant: ScheduledPlanGrant, local_date: date) -> bool:
+    return (isinstance(context, ExecutionContext) and context.origin is Origin.SCHEDULED
+            and context.actor == SCHEDULED_PLAN_ACTOR and context._planning_day == local_date
+            and isinstance(grant, ScheduledPlanGrant) and context.allowed_actions == {grant}
+            and not context.allowed_area_ids)
 
 
 def issue_approved_context(

@@ -99,6 +99,9 @@ class ScheduleService:
         row = self._settings()
         return SettingsView.model_validate(row), resource_etag(row)
 
+    def _settings_view(self) -> SettingsView:
+        return SettingsView.model_validate(self._settings())
+
     def update_settings(self, data: SettingsPatch, *, context: ExecutionContext,
                         if_match: str | None) -> tuple[SettingsView, str]:
         with self._write(context):
@@ -362,6 +365,9 @@ class ScheduleService:
     def calendar_days(self, start: date, end: date, *, context: ExecutionContext,
                       diagnostic_limit: int | None = None) -> list[CalendarDay]:
         _owner(context)
+        return self._calendar_days(start, end, diagnostic_limit=diagnostic_limit)
+
+    def _calendar_days(self, start: date, end: date, *, diagnostic_limit: int | None = None) -> list[CalendarDay]:
         days, windows, settings, zone = self._range(start, end)
         settings_view = SettingsView.model_validate(settings)
         events = [EventView.model_validate(row) for row in

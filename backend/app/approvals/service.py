@@ -28,7 +28,10 @@ from app.memory.service import MemoryService
 from app.planning.models import DailyPlan
 from app.planning.schemas import DraftReplacement, PlanProposalSnapshot
 from app.planning.service import PlanService, elapsed_slot_diagnostics
-from app.policy import Action, ExecutionContext, Origin, Outcome, issue_approved_context, issue_scoped_context
+from app.policy import (
+    SCHEDULED_PLAN_ACTOR, Action, ExecutionContext, Origin, Outcome, ScheduledPlanGrant, has_scheduled_plan_grant,
+    issue_approved_context, issue_scoped_context,
+)
 
 _PROPOSAL_TTL = timedelta(minutes=10)
 _SCOPED_ORIGINS = {Origin.AGENT, Origin.SCHEDULED}
@@ -269,6 +272,46 @@ class ProposalService:
         self.session.add(receipt)
         return _proposal_view(row, datetime.now(timezone.utc))
 
+    def apply_scheduled_adaptation(self, local_date: date, *, context: ExecutionContext, fingerprint: str,
+                                   now: datetime) -> ProposalView | None:
+        """Seal a current worker draft in the same transaction as the automation job."""
+        if not has_scheduled_plan_grant(context, ScheduledPlanGrant.ADAPT, local_date):
+            raise HTTPException(403, 'Scheduled adaptation grant required')
+        acquire_core_lock(self.session)
+        key = (Origin.SCHEDULED.value, context.request_id)
+        receipt = self.session.get(WorkflowReceipt, key, with_for_update=True, populate_existing=True)
+        if receipt is not None:
+            row = self._get_proposal(receipt.proposal_id)
+            if (not self._scheduled_plan_origin(row) or (row.origin, row.request_id) != key
+                    or row.payload.get('local_date') != local_date.isoformat()
+                    or receipt.proposal_digest != _proposal_digest(row, request_digest=receipt.digest)):
+                raise HTTPException(409, 'Scheduled plan receipt does not match the saved proposal')
+            return _proposal_view(row, now)
+
+        snapshot = PlanService(self.session).prepare_scheduled_adaptation(
+            local_date, context=context, fingerprint=fingerprint, now=now,
+        )
+        if snapshot is None:
+            return None
+
+        previous = self.session.scalars(select(Proposal).join(DailyPlan, DailyPlan.id == Proposal.target_id).where(
+            Proposal.origin == Origin.SCHEDULED, Proposal.operation == Action.PLAN_ACTIVATE,
+            Proposal.status == 'pending', DailyPlan.local_date == local_date,
+        ).with_for_update(of=Proposal))
+        for row in previous:
+            row.status = 'expired' if row.expires_at <= now else 'conflict'
+            row.decided_at = now
+
+        payload = snapshot.model_dump(mode='json')
+        receipt = WorkflowReceipt(origin=key[0], request_id=key[1],
+                                  digest=self._scheduled_plan_digest(context.request_id, payload))
+        row = self._seal_proposal(
+            context, receipt, action=Action.PLAN_ACTIVATE, target_id=snapshot.plan_id, area_id=None,
+            payload=payload, reason='Current planning inputs changed', versions={}, created_at=now,
+        )
+        self.session.add(receipt)
+        return _proposal_view(row, now)
+
     def _seal_proposal(self, context: ExecutionContext, receipt: WorkflowReceipt, *, action: str,
                        target_id: int | None, area_id: int | None, payload: dict, reason: str,
                        versions: dict[str, str], created_at: datetime) -> Proposal:
@@ -322,7 +365,7 @@ class ProposalService:
                 self._approve_owner_action(row, receipt, context)
             elif row.operation != Action.PLAN_ACTIVATE:
                 self._approve_task(row, receipt, context)
-            elif (snapshot := self._verified_plan(row, context)) is None:
+            elif (snapshot := self._verified_plan(row, receipt, context)) is None:
                 row.status = "conflict"
             else:
                 plan = self.session.get(DailyPlan, snapshot.plan_id)
@@ -535,16 +578,32 @@ class ProposalService:
         versions[f"{model.__tablename__}/{record_id}"] = version
         return row
 
-    def _verified_plan(self, row: Proposal, approver: ExecutionContext) -> PlanProposalSnapshot | None:
-        # Compare the persisted owner marker to the authenticated single owner.
-        if (row.origin != Origin.OWNER_HTTP or row.actor != approver.actor
-                or row.allowed_actions or row.allowed_area_ids or row.area_id is not None or row.expected_versions):
+    @staticmethod
+    def _scheduled_plan_origin(row: Proposal) -> bool:
+        return (row.operation == Action.PLAN_ACTIVATE and row.origin == Origin.SCHEDULED
+                and row.actor == SCHEDULED_PLAN_ACTOR and row.allowed_actions == [ScheduledPlanGrant.ADAPT]
+                and not row.allowed_area_ids and row.area_id is None and not row.expected_versions)
+
+    @staticmethod
+    def _scheduled_plan_digest(request_id: UUID, payload: dict) -> str:
+        return _digest([str(request_id), SCHEDULED_PLAN_ACTOR, ScheduledPlanGrant.ADAPT, payload])
+
+    def _verified_plan(self, row: Proposal, receipt: WorkflowReceipt,
+                       approver: ExecutionContext) -> PlanProposalSnapshot | None:
+        owner = (row.origin == Origin.OWNER_HTTP and row.actor == approver.actor
+                 and not row.allowed_actions and not row.allowed_area_ids and row.area_id is None
+                 and not row.expected_versions)
+        scheduled = (self._scheduled_plan_origin(row) and receipt.scenario_key is None
+                     and receipt.digest == self._scheduled_plan_digest(row.request_id, row.payload))
+        if not (owner or scheduled):
             return None
         try:
             snapshot = PlanProposalSnapshot.model_validate(row.payload)
         except (ValueError, TypeError):
             return None
         if snapshot.plan_id != row.target_id or _digest(snapshot.model_dump(mode="json")) != _digest(row.payload):
+            return None
+        if scheduled and (snapshot.active_base is None or snapshot.active_base.status != 'active'):
             return None
         try:
             actual = PlanService(self.session).get_draft_for_proposal(
