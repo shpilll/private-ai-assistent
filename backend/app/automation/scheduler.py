@@ -5,10 +5,11 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.automation.models import AutomationJob
 from app.automation.queue import enqueue_job, utc_instant
 from app.automation.schemas import AutomationConfig
 from app.automation.service import get_settings
@@ -89,8 +90,7 @@ def _lead(schedule: Schedule, kind: str) -> timedelta | None:
     return timedelta(minutes=minutes) if minutes is not None else None
 
 
-def _target_statements(kind: str, *, start: datetime | None = None, end: datetime | None = None,
-                       dates: tuple[date, ...] = (), record_id: int | None = None):
+def _reminder_queries(kind: str):
     """Keep instant and date-only targets distinct and query only active records."""
     if kind == 'deadline':
         active = Task.status.not_in(('done', 'cancelled'))
@@ -108,13 +108,33 @@ def _target_statements(kind: str, *, start: datetime | None = None, end: datetim
         result = select(id_column, target).where(active, target.is_not(None))
         if kind == 'review':
             result = result.join(LearningRoadmap, LearningRoadmap.id == LearningTopic.roadmap_id)
-        if record_id is not None:
-            yield result.where(id_column == record_id)
-        elif date_only:
-            if dates:
-                yield result.where(target.in_(dates)).order_by(target, id_column)
+        yield result, id_column, target, date_only
+
+
+def _utc_iso(timestamp):
+    """Render a UTC wall timestamp like Python's datetime.isoformat()."""
+    seconds = func.to_char(timestamp, 'YYYY-MM-DD"T"HH24:MI:SS')
+    fraction = func.to_char(timestamp, 'US')
+    return func.concat(seconds, case((fraction == '000000', ''), else_=func.concat('.', fraction)), '+00:00')
+
+
+def _unseen_reminders(kind: str, start: datetime, end: datetime, lead: timedelta, schedule: Schedule):
+    boundary_dates = {instant.astimezone(schedule.zone).date() for instant in (start, end)}
+    for query, record_id, target, date_only in _reminder_queries(kind):
+        prefix = func.concat(f'reminder:{kind}:', record_id, ':')
+        if date_only:
+            for day in sorted(boundary_dates):
+                anchor = _local_minute(day, schedule.config.date_reminder_time, schedule.zone)
+                if anchor is None or not start < anchor <= end:
+                    continue
+                key = func.concat(prefix, f'{day.isoformat()}:{(anchor - lead).isoformat()}')
+                seen = select(AutomationJob.id).where(AutomationJob.key == key).exists()
+                yield query.where(target == day, ~seen).order_by(record_id)
         else:
-            yield result.where(target > start, target <= end).order_by(target, id_column)
+            utc_target = func.timezone('UTC', target)
+            key = func.concat(prefix, _utc_iso(utc_target), ':', _utc_iso(utc_target - lead))
+            seen = select(AutomationJob.id).where(AutomationJob.key == key).exists()
+            yield query.where(target > start, target <= end, ~seen).order_by(target, record_id)
 
 
 def _reminder(kind: str, record_id: int, target: date | datetime, schedule: Schedule,
@@ -144,13 +164,9 @@ def reminder_triggers(session: Session, schedule: Schedule, now: datetime):
         if lead is None:
             continue
         start, end = now + lead - REMINDER_GRACE, now + lead
-        boundary_dates = {instant.astimezone(schedule.zone).date() for instant in (start, end)}
-        dates = tuple(day for day in sorted(boundary_dates)
-                      if (anchor := _local_minute(day, schedule.config.date_reminder_time, schedule.zone)) is not None
-                      and start < anchor <= end)
-        # Bound each scan even when many records share the same target time.
+        # Exclude exact occurrences already in the queue before consuming the scan budget.
         eligible = 0
-        for statement in _target_statements(kind, start=start, end=end, dates=dates):
+        for statement in _unseen_reminders(kind, start, end, lead, schedule):
             for record_id, target in session.execute(statement.limit(_SCAN_LIMIT - eligible)):
                 if trigger := _reminder(kind, record_id, target, schedule, lead, now):
                     yield trigger
@@ -164,8 +180,8 @@ def current_reminder(session: Session, schedule: Schedule, payload: dict, now: d
     if kind not in _ENTITY_TYPES or type(record_id) is not int:
         return None
     if (lead := _lead(schedule, kind)) is not None:
-        for statement in _target_statements(kind, record_id=record_id):
-            row = session.execute(statement).one_or_none()
+        for statement, id_column, _, _ in _reminder_queries(kind):
+            row = session.execute(statement.where(id_column == record_id)).one_or_none()
             if row is not None:
                 return _reminder(kind, *row, schedule, lead, now)
     return None

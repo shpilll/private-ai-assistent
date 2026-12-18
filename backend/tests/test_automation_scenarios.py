@@ -195,6 +195,34 @@ class AutomationScenarioTests(unittest.TestCase):
         self.automation(event_lead_minutes=14)
         self.tick(NOW + timedelta(minutes=4))
         self.assertEqual(len(self.rows(Notification)), 2)
+        self.assertEqual(len(self.rows(AutomationJob)), 4)
+
+    def test_reminder_discovery_advances_after_a_batch_of_identical_target_times(self):
+        self.configure(deadline_lead_minutes=15)
+        deadline = NOW + timedelta(minutes=15, microseconds=123456)
+        with Session(self.engine) as session, session.begin():
+            session.add_all(Task(title='Timed deadline', due_at=deadline) for _ in range(201))
+
+        self.scan(NOW + timedelta(seconds=1))
+        first_batch = self.rows(AutomationJob)
+        self.assertEqual(len(first_batch), 200)
+        self.scan(NOW + timedelta(seconds=16))
+        discovered = self.rows(AutomationJob)
+        self.assertEqual(len(discovered), 201)
+        self.assertEqual({job.payload['entity_id'] for job in discovered}, set(range(1, 202)))
+
+    def test_reminder_discovery_advances_from_exact_to_date_only_deadlines(self):
+        self.configure(deadline_lead_minutes=15, date_reminder_time='09:15')
+        deadline = NOW + timedelta(minutes=15)
+        with Session(self.engine) as session, session.begin():
+            session.add_all(Task(title='Timed deadline', due_at=deadline) for _ in range(200))
+        dated = self.task(due_date='2035-01-08')
+
+        self.scan(NOW)
+        self.scan(NOW + timedelta(seconds=15))
+        discovered = self.rows(AutomationJob)
+        self.assertEqual(len(discovered), 201)
+        self.assertIn(dated['id'], {job.payload['entity_id'] for job in discovered})
 
     def test_midnight_reminder_scan_does_not_count_ineligible_dates_against_limit(self):
         self.configure(deadline_lead_minutes=0, date_reminder_time='00:05')
