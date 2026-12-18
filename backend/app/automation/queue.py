@@ -1,7 +1,7 @@
 """Claim and execute database-only automation effects atomically."""
 
 from collections.abc import Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from sqlalchemy import select
@@ -13,9 +13,10 @@ from sqlalchemy.orm import Session
 from app.automation.models import JOB_KINDS, MAX_ATTEMPTS, AutomationJob
 
 
-def require_aware(value: datetime) -> None:
+def utc_instant(value: datetime) -> datetime:
     if value.utcoffset() is None:
         raise ValueError('Automation timestamps require a UTC offset')
+    return value.astimezone(UTC)
 
 
 def retry_delay(attempts: int) -> timedelta:
@@ -32,8 +33,8 @@ def insert_once(session: Session, model, values: dict):
 
 def enqueue_job(session: Session, *, kind: str, key: str, due_at: datetime, expires_at: datetime,
                 payload: dict) -> AutomationJob:
-    require_aware(due_at)
-    require_aware(expires_at)
+    due_at = utc_instant(due_at)
+    expires_at = utc_instant(expires_at)
     if kind not in JOB_KINDS or due_at >= expires_at or not key:
         raise ValueError('Invalid automation kind, key or time window')
     return insert_once(session, AutomationJob, dict(kind=kind, key=key, due_at=due_at, expires_at=expires_at,
@@ -52,7 +53,7 @@ def _skip_expired(session: Session, now: datetime) -> bool:
 def run_one(engine: Engine, handlers: Mapping[str, Callable[[Session, AutomationJob], bool | None]],
             *, now: datetime, monotonic_clock: Callable[[], float] = monotonic) -> bool:
     """Process one due job. A handler can return False to record a deliberate skip."""
-    require_aware(now)
+    now = utc_instant(now)
     started_at = monotonic_clock()
     with Session(engine) as session, session.begin():
         skipped = _skip_expired(session, now)

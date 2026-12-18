@@ -11,7 +11,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.automation.models import MAX_ATTEMPTS, Notification
-from app.automation.queue import insert_once, require_aware, retry_delay
+from app.automation.queue import insert_once, retry_delay, utc_instant
 
 
 LEASE_DURATION = timedelta(minutes=5)
@@ -30,7 +30,7 @@ class DeliveryMessage:
 
 def enqueue_notification(session: Session, *, kind: str, key: str, entity_type: str | None,
                          entity_id: int | None, payload: dict, expires_at: datetime) -> Notification:
-    require_aware(expires_at)
+    expires_at = utc_instant(expires_at)
     if not key or not _METADATA_CODE.fullmatch(kind) or (
         entity_type is not None and not _METADATA_CODE.fullmatch(entity_type)
     ):
@@ -63,7 +63,7 @@ def _claim(session: Session, now: datetime) -> tuple[DeliveryMessage, int] | Non
 def deliver_one(engine: Engine, transport: Callable[[DeliveryMessage], None] | None,
                 *, now: datetime, monotonic_clock: Callable[[], float] = monotonic) -> bool:
     """Attempt a send with a stable idempotency key and no open database transaction."""
-    require_aware(now)
+    now = utc_instant(now)
     if transport is None:
         return False
     started_at = monotonic_clock()

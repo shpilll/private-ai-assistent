@@ -266,3 +266,53 @@ class AutomationTests(unittest.TestCase):
         self.assertFalse(deliver_one(self.engine, fail, now=early, monotonic_clock=clock))
         self.assertTrue(run_one(self.engine, {'morning': lambda *_: None}, now=expected_retry, monotonic_clock=clock))
         self.assertTrue(deliver_one(self.engine, lambda _: None, now=expected_retry, monotonic_clock=clock))
+
+    def test_second_fold_uses_absolute_lease_and_retry_time(self):
+        from zoneinfo import ZoneInfo
+
+        from app.automation.delivery import deliver_one, enqueue_notification
+        from app.automation.models import AutomationJob, Notification
+        from app.automation.queue import enqueue_job, run_one
+
+        zone = ZoneInfo('America/New_York')
+        now = datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=zone)
+        due = datetime(2026, 11, 1, 1, 45, fold=0, tzinfo=zone)
+        with Session(self.engine) as session, session.begin():
+            enqueue_job(session, kind='morning', key='fold-job', due_at=due, expires_at=now, payload={})
+            job = enqueue_job(session, kind='morning', key='fold-retry', due_at=due,
+                              expires_at=now + timedelta(hours=2), payload={})
+            job_id = job.id
+            notification = enqueue_notification(session, kind='reminder', key='fold-send', entity_type=None,
+                                                entity_id=None, payload={}, expires_at=now + timedelta(hours=2))
+            record_id = notification.id
+
+        ticks = [0.0]
+
+        def clock():
+            return ticks[0]
+
+        def slow_failure(*args):
+            ticks[0] += 180
+            raise ValueError('slow failure')
+
+        self.assertTrue(run_one(self.engine, {'morning': slow_failure}, now=now, monotonic_clock=clock))
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(AutomationJob, job_id).available_at,
+                             datetime(2026, 11, 1, 6, 34, tzinfo=UTC))
+
+        claim_observations = []
+
+        def accept_then_fail(message):
+            with Session(self.engine) as session:
+                claim_observations.append(session.get(Notification, message.id).lease_until)
+            claim_observations.append(deliver_one(self.engine, lambda _: None, now=now, monotonic_clock=clock))
+            slow_failure()
+
+        self.assertTrue(deliver_one(self.engine, accept_then_fail, now=now, monotonic_clock=clock))
+        self.assertEqual(claim_observations, [datetime(2026, 11, 1, 6, 35, tzinfo=UTC), False])
+        with Session(self.engine) as session:
+            row = session.get(Notification, record_id)
+            self.assertEqual((row.state, row.attempts), ('pending', 1))
+            self.assertEqual(row.available_at, datetime(2026, 11, 1, 6, 34, tzinfo=UTC))
+        self.assertFalse(deliver_one(self.engine, lambda _: None, now=datetime(2026, 11, 1, 6, 33, 59, tzinfo=UTC)))
+        self.assertTrue(deliver_one(self.engine, lambda _: None, now=datetime(2026, 11, 1, 6, 34, tzinfo=UTC)))
