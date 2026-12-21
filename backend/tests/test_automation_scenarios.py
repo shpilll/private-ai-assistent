@@ -315,6 +315,29 @@ class AutomationScenarioTests(unittest.TestCase):
         self.assertEqual(self.call('GET', PLANS).json()['id'], pending.target_id)
         self.assertEqual(len(self.rows(Notification)), 3)
 
+    def test_recurrent_priority_conflict_creates_a_fresh_approval_proposal(self):
+        self.configure(adaptation_enabled=True)
+        task = self.task()
+        path = f'/api/tasks/{task["id"]}'
+        active_id = self.activate()
+        for minute, priority in enumerate(('high', 'critical')):
+            self.change(path, {'priority': priority})
+            self.tick(NOW + timedelta(minutes=minute))
+
+        self.change(path, {'title': 'Renamed'})
+        self.tick(NOW + timedelta(minutes=2))
+        self.change(path, {'priority': 'high'})
+        self.tick(NOW + timedelta(minutes=3))
+        self.tick(NOW + timedelta(minutes=4))
+        scheduled = [row for row in self.rows(Proposal) if row.origin == 'scheduled']
+        self.assertCountEqual([row.status for row in scheduled], ['conflict', 'conflict', 'pending'])
+        self.assertEqual(len(self.rows(Notification)), 3)
+        self.assertEqual(self.call('GET', PLANS).json()['id'], active_id)
+        pending, = [row for row in scheduled if row.status == 'pending']
+        approved = self.call('POST', f'/api/proposals/{pending.id}/approve').json()
+        self.assertEqual(approved['status'], 'approved')
+        self.assertEqual(self.call('GET', PLANS).json()['id'], pending.target_id)
+
     def test_scoped_context_cannot_mint_the_worker_grant_or_activate_plans(self):
         from app.policy import ScheduledPlanGrant
 

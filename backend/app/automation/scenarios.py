@@ -11,7 +11,7 @@ from app.analytics.service import build_report
 from app.approvals.service import ProposalService
 from app.automation.delivery import enqueue_notification
 from app.automation.models import AutomationJob, AutomationReport, Notification
-from app.automation.scheduler import DAILY_KINDS, current_reminder, current_schedule, daily_trigger
+from app.automation.scheduler import DAILY_KINDS, adaptation_trigger, current_reminder, current_schedule, daily_trigger
 from app.knowledge.service import acquire_core_lock
 from app.planning.service import PlanService
 from app.policy import ScheduledPlanGrant, _issue_scheduled_plan_context
@@ -79,13 +79,14 @@ def run_scenario(session: Session, job: AutomationJob, *, clock: Callable[[], da
         _notify(session, kind='morning', key=key, entity_type='daily_plan', entity_id=draft.id, now=now)
         return True
 
-    fingerprint = job.payload.get('fingerprint')
-    if (job.kind != 'adaptation' or not schedule.config.adaptation_enabled or not isinstance(fingerprint, str)
-            or job.payload.get('local_date') != str(day) or job.key != f'adaptation:{day}:{fingerprint}'):
+    if job.kind != 'adaptation':
+        return False
+    trigger = adaptation_trigger(session, schedule, now)
+    if trigger is None or trigger.key != job.key or trigger.payload != job.payload:
         return False
     context = _issue_scheduled_plan_context(ScheduledPlanGrant.ADAPT, day, request_id=request_id)
     proposal = ProposalService(session).apply_scheduled_adaptation(
-        day, context=context, fingerprint=fingerprint, now=now,
+        day, context=context, fingerprint=trigger.payload['fingerprint'], now=now,
     )
     if proposal is None:
         return False

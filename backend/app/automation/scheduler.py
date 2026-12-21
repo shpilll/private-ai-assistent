@@ -79,10 +79,21 @@ def adaptation_trigger(session: Session, schedule: Schedule, now: datetime) -> T
         if error.status_code not in (409, 422):
             raise
         return None
-    if change is not None:
-        return Trigger('adaptation', f'adaptation:{day}:{change}', now, now + DAILY_GRACE,
-                       {'local_date': str(day), 'fingerprint': change})
-    return None
+    if change is None:
+        return None
+    previous = session.execute(select(AutomationJob.id, AutomationJob.payload).where(
+        AutomationJob.kind == 'adaptation', AutomationJob.state == 'done',
+        AutomationJob.payload['local_date'].as_string() == str(day),
+    ).order_by(AutomationJob.id.desc()).limit(1)).one_or_none()
+    if previous is not None and previous.payload.get('fingerprint') == change:
+        return None
+    # A previously proposed conflict can recur after a different proposal supersedes it.
+    # The committed predecessor distinguishes that recurrence from duplicate polls.
+    key = f'adaptation:{day}:{change}'
+    if previous is not None:
+        key = f'{key}:{previous.id}'
+    return Trigger('adaptation', key, now, now + DAILY_GRACE,
+                   {'local_date': str(day), 'fingerprint': change})
 
 
 def _lead(schedule: Schedule, kind: str) -> timedelta | None:
