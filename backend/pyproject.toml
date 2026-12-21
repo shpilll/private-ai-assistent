@@ -22,3 +22,7 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[project.optional-dependencies]
+telegram = ["aiogram>=3.26,<4"]
+telegram-voice = ["faster-whisper>=1.2,<2"]

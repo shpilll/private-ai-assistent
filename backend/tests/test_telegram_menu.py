@@ -1,0 +1,62 @@
+from datetime import UTC, datetime
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+
+from app.telegram.menu import Menu
+
+
+class MenuTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.api = SimpleNamespace(read=AsyncMock(), assistant=AsyncMock())
+        self.session = SimpleNamespace(backend=self.api, execute=AsyncMock(return_value=httpx.Response(200, json={})),
+                                       issue=Mock(return_value='token'), bind=Mock())
+        self.send = AsyncMock(return_value=123)
+        self.send_file = AsyncMock()
+        self.menu = Menu(self.send, self.send_file, clock=lambda: datetime(2026, 12, 21, 21, tzinfo=UTC))
+
+    async def test_manual_task_command_never_calls_model(self):
+        await self.menu.text('/add Подготовиться к собеседованию', self.session)
+        self.api.assistant.assert_not_called()
+        action, = json.loads(self.session.execute.await_args.args[0]._encoded)['body']['actions']
+        self.assertEqual(action, {'operation': 'create_task', 'data': {'title': 'Подготовиться к собеседованию'}})
+
+    async def test_day_uses_owner_timezone(self):
+        self.api.read.side_effect = [
+            httpx.Response(200, json={'timezone': 'Asia/Novosibirsk'}),
+            httpx.Response(200, json={'items': [{'title': 'SQL'}], 'revision': 1}),
+            httpx.Response(200, json=[{'events': []}]),
+        ]
+        await self.menu.text('План и календарь', self.session)
+        self.assertEqual(self.api.read.await_args_list[1].args[0], '/api/plans/2026-12-22')
+        self.assertIn('SQL', self.send.await_args.args[0])
+        self.api.assistant.assert_not_called()
+
+    async def test_assistant_shows_exact_preview_before_binding_button(self):
+        action = {'operation': 'create_task', 'data': {'title': 'SQL', 'due_date': '2026-12-22'}}
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'preview', 'preview': {'actions': [action]}})
+        await self.menu.text('/ai command Добавь SQL', self.session)
+        self.api.assistant.assert_awaited_once_with('Добавь SQL', mode='command')
+        self.session.execute.assert_not_awaited()
+        shown = self.send.await_args.args[0]
+        self.assertIn('SQL', shown)
+        self.assertIn('2026-12-22', shown)
+        self.assertEqual(json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'], [action])
+        self.session.bind.assert_called_once_with('token', 123)
+
+    async def test_voice_transcript_is_text_assistant_input_even_when_it_starts_with_slash(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error', 'error': {'code': 'no_key'}})
+        await self.menu.assistant('/add SQL', self.session)
+        self.api.assistant.assert_awaited_once_with('/add SQL', mode='auto')
+        self.session.execute.assert_not_awaited()
+        self.assertIn('/menu', self.send.await_args.args[0])
+
+    async def test_export_uses_exact_offset_and_exposes_next_page(self):
+        self.api.read.return_value = httpx.Response(200, content=b'synthetic,csv\n', headers={'X-Next-Offset': '100'})
+        await self.menu.text('/export tasks csv offset=50', self.session)
+        self.api.read.assert_awaited_once_with('/api/export/tasks', params={'format': 'csv', 'offset': 50})
+        self.send_file.assert_awaited_once_with('lifeos-tasks.csv', b'synthetic,csv\n')
+        self.assertIn('/export tasks csv offset=100', self.send.await_args.args[0])

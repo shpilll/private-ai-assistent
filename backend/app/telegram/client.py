@@ -85,6 +85,6 @@ class BackendClient:
             if len(content) + len(part) > _MAX_RESPONSE_BYTES:
                 raise BackendUnavailable()
             content.extend(part)
-        headers = {name: response.headers[name] for name in ("ETag", "Content-Type", "Content-Disposition")
+        headers = {name: response.headers[name] for name in ("ETag", "Content-Type", "Content-Disposition", "X-Next-Offset")
                    if name in response.headers}
         return httpx.Response(status, content=bytes(content), headers=headers)

@@ -1,0 +1,15 @@
+FROM python:3.12-slim
+WORKDIR /srv/assistant
+ARG LIFEOS_TELEGRAM_WITH_WHISPER=0
+COPY pyproject.toml .
+COPY app ./app
+RUN --mount=type=cache,target=/root/.cache/pip \
+    if [ "$LIFEOS_TELEGRAM_WITH_WHISPER" = 1 ]; then \
+      pip install --timeout 90 '.[telegram,telegram-voice]'; \
+    else \
+      pip install --timeout 90 '.[telegram]'; \
+    fi
+COPY tests ./tests
+RUN useradd -m -u 10001 lifeos && install -d -o lifeos -g lifeos -m 0700 /state
+USER lifeos
+CMD ["python", "-m", "app.telegram.runner"]
