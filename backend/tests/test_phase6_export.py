@@ -76,7 +76,8 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.client.get(path, params=WINDOW).status_code, 401)
         self.assertEqual(self.client.get(path, params=WINDOW, auth=('owner', self.token)).status_code, 200)
         for dataset, params in [
-            ('settings', {}), ('tasks', {'format': self.token}), ('tasks', {'limit': 201}),
+            ('settings', {}), ('tasks', {'format': self.token}), ('tasks', {'limit': self.token}),
+            ('tasks', {'start_date': self.token}), ('tasks', {'limit': 201}),
             ('tasks', {'offset': 100001}), ('tasks', {'end_date': '2026-04-08'}),
             ('tasks', {'end_date': '2026-03-07'}), ('tasks', {'start_date': '2026-03-08T00:00:00Z'}),
             ('analytics', {'offset': 1}),
@@ -119,6 +120,9 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('<img', md.text)
         self.assertNotIn('](https://', md.text)
 
+        with patch.dict(os.environ, {'POSTGRES_PASSWORD': 'America/New_York'}):
+            self.assertEqual(self.export('tasks').json()['timezone'], '[redacted]')
+
     def test_task_selection_uses_owner_dates_and_preserves_legacy_source_and_current_status(self):
         self.db.add_all([
             Task(id=1, title='Legacy deadline', source='legacy_unknown', status='done', due_date=DAY,
@@ -147,6 +151,14 @@ class ExportTests(unittest.TestCase):
         last = all_tasks.json()['rows'][-1]
         self.assertEqual(last['id'], 6)
         self.assertIsNone(last['created_at'])
+
+    def test_oversized_legacy_text_is_explicitly_marked_as_omitted(self):
+        self.db.add(Task(id=1, title='Task', due_date=DAY, description='x' * 4001))
+        self.db.commit()
+        row, = self.page('tasks')
+        self.assertIsNone(row['description'])
+        self.assertIs(row['description_omitted'], True)
+        self.assertIs(row['waiting_reason_omitted'], False)
 
     def test_calendar_merges_and_pages_event_and_availability_rows(self):
         self.db.add_all([

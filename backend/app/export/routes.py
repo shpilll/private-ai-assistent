@@ -3,11 +3,14 @@
 import csv
 from io import StringIO
 import json
+import re
 from string import punctuation
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
 from app.analytics.service import build_report
@@ -19,11 +22,30 @@ from app.scheduling.schemas import LocalDate
 from app.security import configured_secret_redactor, owner_execution
 
 
-router = APIRouter(prefix='/api/export', tags=['export'], dependencies=[Depends(owner_execution)])
+DOWNLOAD_HEADERS = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
+
+
+class ExportRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                return JSONResponse({'detail': 'Invalid export query parameters'}, status_code=422,
+                                    headers=DOWNLOAD_HEADERS)
+
+        return handler
+
+
+router = APIRouter(prefix='/api/export', tags=['export'], dependencies=[Depends(owner_execution)],
+                   route_class=ExportRoute)
 FORMATS = {'json': ('json', 'application/json'), 'csv': ('csv', 'text/csv'),
            'markdown': ('md', 'text/markdown')}
 MAX_BYTES = 2 * 1024 * 1024
 MAX_OFFSET = 100_000
+_FORMULA_START = re.compile(r'^[\s\ufeff\u200b]*[=+\-@＝＋－＠]')
 
 
 def _metrics(value, path=''):
@@ -44,7 +66,7 @@ def _cell(value):
 def _csv_cell(value):
     cell = _cell(value)
     if isinstance(value, str) and cell and (
-        cell[0] in '\t\r\n' or cell.lstrip(' \t\r\n\ufeff\u200b')[:1] in ('=', '+', '-', '@', '＝', '＋', '－', '＠')
+        cell[0] in '\t\r\n' or _FORMULA_START.match(cell)
     ):
         return "'" + cell
     return cell
@@ -90,8 +112,7 @@ def export(dataset: str, session: Annotated[Session, Depends(session_for_request
     acquire_core_lock(session, shared=True)
     clean = configured_secret_redactor()
     extension, mime = FORMATS[format]
-    headers = {'Content-Disposition': f'attachment; filename="lifeos-{dataset}.{extension}"',
-               'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}
+    headers = DOWNLOAD_HEADERS | {'Content-Disposition': f'attachment; filename="lifeos-{dataset}.{extension}"'}
     if dataset == 'analytics':
         payload = clean(build_report(session, start_date=days[0], end_date=days[-1]))
         columns, rows = ('metric', 'value'), _metrics(payload)
@@ -100,7 +121,7 @@ def export(dataset: str, session: Annotated[Session, Depends(session_for_request
         page_size, page_at = limit or 50, offset or 0
         columns, selected, has_more = collection_page(session, dataset, days, zone, limit=page_size, offset=page_at)
         rows = clean(selected)
-        payload = {'dataset': dataset, 'timezone': zone.key, 'rows': rows}
+        payload = {'dataset': dataset, 'timezone': clean(zone.key), 'rows': rows}
         if has_more and page_at + page_size <= MAX_OFFSET:
             headers['X-Next-Offset'] = str(page_at + page_size)
 

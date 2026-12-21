@@ -22,7 +22,9 @@ def owner_zone(session: Session) -> ZoneInfo:
 
 def _bounded_text(field):
     # Omit an oversized value in full so its prefix cannot expose part of a credential.
-    return case((func.length(field) <= 4000, field)).label(field.key)
+    too_long = func.length(field) > 4000
+    return (case((~too_long, field)).label(field.key),
+            func.coalesce(too_long, False).label(f'{field.key}_omitted'))
 
 
 def _within(field, start, end):
@@ -36,9 +38,9 @@ def _overlap(start_field, end_field, start, end):
 
 def _tasks(start_date, end_date, start, end):
     query = select(
-        Task.id, Task.title, _bounded_text(Task.description), Task.category_id, Task.project_id,
+        Task.id, Task.title, *_bounded_text(Task.description), Task.category_id, Task.project_id,
         Task.goal_id, Task.status, Task.priority, Task.due_date, Task.due_at, Task.estimated_minutes,
-        Task.completed_at, Task.deferred_until, _bounded_text(Task.waiting_reason), Task.source,
+        Task.completed_at, Task.deferred_until, *_bounded_text(Task.waiting_reason), Task.source,
         Task.created_at, Task.updated_at,
     ).order_by(Task.id)
     if start_date is None:
@@ -56,12 +58,12 @@ def _tasks(start_date, end_date, start, end):
 def _calendar(_, __, start, end):
     events = select(
         literal('event').label('kind'), Event.id, Event.start_at, Event.end_at,
-        Event.title, _bounded_text(Event.description), Event.status, Event.source, Event.category_id,
+        Event.title, *_bounded_text(Event.description), Event.status, Event.source, Event.category_id,
         null().label('state'), null().label('local_date'), null().label('timezone'),
     ).where(_overlap(Event.start_at, Event.end_at, start, end))
     availability = select(
         literal('availability'), Availability.id, Availability.start_at, Availability.end_at,
-        null(), null(), null(), null(), null(),
+        null(), null(), literal(False), null(), null(), null(),
         Availability.state, Availability.local_date, Availability.timezone,
     ).where(_overlap(Availability.start_at, Availability.end_at, start, end))
     rows = union_all(events, availability).subquery()
