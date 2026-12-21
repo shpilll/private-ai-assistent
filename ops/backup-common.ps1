@@ -92,7 +92,7 @@ function Get-ComposeTarget([string]$Project, [string]$EnvPath, [string]$Override
     if ($OverridePath) {
         $Reference = (Invoke-Docker 'Resolve base Compose project' ($Base + @('--profile', '*', 'config', '--format', 'json'))) |
             ConvertFrom-Json -AsHashtable
-        if ($Model.networks.default.ipam) {
+        if ($Model.networks.default.ipam.Count -gt 0) {
             $Ipam = $Model.networks.default.ipam
             if ($Ipam.Count -ne 1 -or $Ipam.config.Count -ne 1 -or $Ipam.config[0].Count -ne 1 -or
                 $Ipam.config[0].subnet -cnotmatch '^[0-9.]+/[0-9]{1,2}$') {
@@ -131,6 +131,16 @@ function Get-ProjectVolume([string]$Project, [string]$Volume, [switch]$Optional,
     return $Info.Name
 }
 
+function New-RestoreVolume($Target, [string]$Volume) {
+    $Project = $Target.project
+    # Verify a nonce after Docker's idempotent create so an existing volume cannot be adopted.
+    # Compose's identity labels allow regular startup to reuse the volume without a temporary config hash.
+    Invoke-Docker 'Allocate fresh restore volume' @('volume', 'create', '--driver', 'local',
+        '--label', "com.docker.compose.project=$Project", '--label', "com.docker.compose.volume=$Volume",
+        '--label', "org.lifeos.restore=$($Target.restoreId)", "${Project}_$Volume") | Out-Null
+    return Get-ProjectVolume $Project $Volume -RestoreId $Target.restoreId
+}
+
 function Get-DatabaseContainer($Target) {
     $Ids = @(Invoke-Docker 'Locate project database' ($Target.arguments + @('ps', '-q', 'db')))
     if ($Ids.Count -ne 1) { throw 'The named project must have exactly one running database container.' }
@@ -140,7 +150,6 @@ function Get-DatabaseContainer($Target) {
     if ($Db.Config.Labels['com.docker.compose.project'] -cne $Target.project -or
         $Db.Config.Labels['com.docker.compose.service'] -cne 'db' -or
         $Db.Config.Labels['com.docker.compose.oneoff'] -cne 'False' -or
-        ($Target.restoreId -and $Db.Config.Labels['org.lifeos.restore'] -cne $Target.restoreId) -or
         -not $Db.State.Running -or $Mounts.Count -ne 1 -or
         $Mounts[0].Type -cne 'volume' -or $Mounts[0].Name -cne $Volume) {
         throw 'Running database container identity mismatch.'
@@ -285,7 +294,7 @@ function Assert-FreshTarget($Target, [string]$Lock = '') {
     $NetworkNames = @(Invoke-Docker 'Check Docker network names' @('network', 'ls', '--format', '{{.Name}}'))
     $VolumeNames = @(Invoke-Docker 'Check Docker volume names' @('volume', 'ls', '-q'))
     if ($Containers.Count -or $Networks.Count -or $Volumes.Count -or
-        ($Names -cmatch ("^" + [regex]::Escape($Project) + "-(db|api|indexer|automation|telegram)-")) -or
+        ($Names -cmatch ("^" + [regex]::Escape($Project) + "-(db|api|indexer|automation|telegram)-[0-9]+$")) -or
         "${Project}_default" -cin $NetworkNames -or "${Project}_postgres_data" -cin $VolumeNames -or
         "${Project}_telegram_state" -cin $VolumeNames -or "${Project}_telegram_models" -cin $VolumeNames -or
         (-not $Lock -and "${Project}-lifeos-restore" -cin $Names)) {

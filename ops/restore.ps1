@@ -29,16 +29,8 @@ $Lock = Invoke-Docker 'Reserve restore project' @('create', '--network', 'none',
 $Stage = $null
 try {
     Assert-FreshTarget $Target $Lock
-    $Stage = New-PrivateStage (Split-Path -Parent $Snapshot)
     $Target.restoreId = [guid]::NewGuid().ToString('N')
-    # Mark new volumes and the database container so a racing project creation cannot receive the restore.
-    $IdentityFile = Join-Path $Stage 'restore-identity.json'
-    $Labels = @{ labels = @{ 'org.lifeos.restore' = $Target.restoreId } }
-    @{
-        services = @{ db = $Labels }
-        volumes = @{ postgres_data = $Labels; telegram_state = $Labels }
-    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $IdentityFile
-    $Target.arguments += @('-f', $IdentityFile)
+    New-RestoreVolume $Target 'postgres_data' | Out-Null
     Invoke-Docker 'Initialize target database' ($Target.arguments + @('up', '-d', '--no-deps', '--no-recreate', '--wait',
         '--wait-timeout', '90', 'db')) | Out-Null
     $Db = Get-DatabaseContainer $Target
@@ -60,6 +52,7 @@ try {
             throw 'PostgreSQL archive revision differs from the manifest.'
         }
         if ($Manifest.files.Contains('telegram-state.zip')) {
+            $Stage = New-PrivateStage (Split-Path -Parent $Snapshot)
             $Bundle = Join-Path $Stage 'telegram-state.zip'
             Copy-Item -LiteralPath (Join-Path $Snapshot 'telegram-state.zip') -Destination $Bundle
             if ((Get-FileHash -LiteralPath $Bundle -Algorithm SHA256).Hash -ne $Manifest.files['telegram-state.zip']) {
@@ -69,6 +62,7 @@ try {
             if ($BotImage -cnotin @(Invoke-Docker 'Check local Telegram image' @('image', 'ls', '--format', '{{.Repository}}:{{.Tag}}', $BotImage))) {
                 Invoke-Docker 'Build Telegram state helper image' ($Target.arguments + @('--profile', 'telegram', 'build', 'telegram')) | Out-Null
             }
+            New-RestoreVolume $Target 'telegram_state' | Out-Null
             Invoke-Docker 'Create stopped target Telegram service' ($Target.arguments + @('--profile', 'telegram',
                 'up', '--no-start', '--no-deps', '--no-recreate', '--no-build', 'telegram')) | Out-Null
             $Volume = Get-ProjectVolume $ProjectName 'telegram_state' -RestoreId $Target.restoreId
