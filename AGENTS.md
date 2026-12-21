@@ -24,6 +24,7 @@ Choose the tier by the consequences of a regression. Reclassify the task if its 
 - Verify security-sensitive changes with targeted checks of the affected trust boundaries. For migrations, rehearse upgrade and recovery on an isolated synthetic restore and verify existing data survives.
 - Use `superpowers:verification-before-completion` to check the actual outcome. Run the full no-key regression on a fresh, explicitly named Compose project before publishing a phase. Run it earlier when a concrete regression risk calls for broader coverage.
 - Check outgoing commits for secrets and private data before publishing verified `dev` to `origin`. Keep `.env`, `LIFEOS_PROJECT.md`, `CODEX_PROMPT.md`, and private artifacts out of commits. Use disposable test configurations and keep the owner's installation and PostgreSQL volume outside development checks.
+- Keep ongoing development on `dev`. Promote to `master` and publish an unused stable tag only when the owner authorizes that release and its required checks pass. Prefer fast-forward, preserve remote history, and verify the published refs without force. Record live integration and pilot status separately from automated release checks.
 
 ## Keep handoffs compact
 

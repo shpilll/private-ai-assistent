@@ -4,8 +4,9 @@ LifeOS is a personal, single-owner, backend-first assistant. Development uses th
 
 ## Current baseline
 
-- Phase 7 code baseline `ea58186` passed 431 tests on a fresh PostgreSQL Compose stand with an empty LLM key. The optional bot image passed 35 mock and adapter tests without network access. See [release verification](docs/lifeos/phase7-verification.md).
-- Schema head `0020_scheduled_plan_proposals`. Phase 6 rehearsed upgrade from `0018_learning_records` and recovery on the pinned Phase 5 image using synthetic restores. See the [upgrade and recovery guide](docs/lifeos/migration-phase6.md).
+- Phase 8 technical baseline `83ef1d1` passed 430 tests on a fresh no-key Compose stand and 35 bot tests with mocked transport. PostgreSQL and Telegram state were restored to a fresh project. The legacy React interface is retired. See [release verification](docs/lifeos/phase8-verification.md).
+- PostgreSQL head `0020_scheduled_plan_proposals`. Recovery on the pinned Phase 7 image passed with synthetic data. See the [local operations guide](docs/lifeos/local-operations.md).
+- Phase 8 is a technical `dev` release. Live Telegram acceptance is pending and gates the stable release. The owner's deployment and seven-day pilot are separate pending milestones.
 
 ## Decisions and constraints
 
@@ -16,6 +17,7 @@ LifeOS is a personal, single-owner, backend-first assistant. Development uses th
 - Development and release checks use disposable Compose projects and synthetic data. The owner's installation, PostgreSQL volume, and private settings stay outside development checks.
 - Phase 6 uses a separate opt-in worker that shares PostgreSQL and the API image. Scheduled plan changes use the existing owner approval path. Reports are deterministic and score only with an owner-configured formula and sufficient recorded data.
 - Phase 7 uses a single optional Telegram poller with exact owner and private-chat checks. The bot uses the owner API for business data and SQLite for adapter receipts and buttons. Optional voice recognition uses local model files. Telegram delivery defaults off.
+- Phase 8 uses Windows Docker Desktop with loopback API access, project-owned volumes, rotating logs, and named-project recovery. The local launcher enforces free model IDs when OpenRouter is configured.
 
 ## Reference
 
