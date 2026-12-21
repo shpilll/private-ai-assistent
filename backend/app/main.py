@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from app.chat.routes import router as chat_router
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -86,9 +86,9 @@ async def invalid_reference(request: Request, exc: InvalidReference):
 
 
 @app.exception_handler(SQLAlchemyError)
-async def database_unavailable(request: Request, exc: SQLAlchemyError):
+async def database_request_failed(request: Request, exc: SQLAlchemyError):
     logger.error("Database request failed")
-    return JSONResponse({"detail": "Database unavailable"}, status_code=503)
+    return PlainTextResponse("Internal Server Error", status_code=500)
 
 
 @app.get("/health/live", tags=["health"])
