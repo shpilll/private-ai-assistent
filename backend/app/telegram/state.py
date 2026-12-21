@@ -1,0 +1,114 @@
+"""Short-lived adapter state. Business receipts belong to the owner API."""
+
+from contextlib import contextmanager
+from secrets import token_urlsafe
+import sqlite3
+from time import time
+
+
+_RECEIPT_SECONDS = 48 * 60 * 60
+_BUTTON_SECONDS = 10 * 60
+_RECEIPT_LIMIT = 4096
+_BUTTON_LIMIT = 128
+
+
+class StoreFull(Exception):
+    pass
+
+
+class Store:
+    def __init__(self, path, *, clock=time):
+        self._path = path
+        self._clock = clock
+
+    @contextmanager
+    def _transaction(self):
+        db = sqlite3.connect(self._path, timeout=1)
+        try:
+            with db:
+                db.execute("PRAGMA secure_delete = ON")
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            db.close()
+
+    def begin(self, key, *, message_id, callback):
+        owner, chat, _ = key
+        now = self._clock()
+        with self._transaction() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS update_receipts (
+                    owner INTEGER NOT NULL, chat INTEGER NOT NULL, update_id INTEGER NOT NULL,
+                    message_id INTEGER, callback TEXT, expires REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+                    intent TEXT, PRIMARY KEY (owner, chat, update_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS buttons (
+                    token TEXT PRIMARY KEY, owner INTEGER NOT NULL, chat INTEGER NOT NULL,
+                    issued_by INTEGER NOT NULL, message_id INTEGER, expires REAL NOT NULL, intent TEXT NOT NULL
+                )
+            """)
+            db.execute("DELETE FROM buttons WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM update_receipts WHERE expires <= ?", (now,))
+            previous = db.execute("""
+                SELECT message_id, callback, done, intent FROM update_receipts
+                WHERE owner = ? AND chat = ? AND update_id = ?
+            """, key).fetchone()
+            if previous is not None:
+                if previous[:2] != (message_id, callback):
+                    return "stale", None
+                return ("duplicate" if previous[2] else "pending"), previous[3]
+
+            if db.execute("SELECT COUNT(*) FROM update_receipts").fetchone()[0] >= _RECEIPT_LIMIT:
+                raise StoreFull("Telegram state is full")
+            intent = None
+            if callback is not None:
+                button = db.execute("""
+                    SELECT intent FROM buttons WHERE token = ? AND owner = ? AND chat = ? AND message_id = ?
+                """, (callback, owner, chat, message_id)).fetchone()
+                if button is None:
+                    return "stale", None
+                intent = button[0]
+                db.execute("DELETE FROM buttons WHERE token = ?", (callback,))
+            db.execute("""
+                INSERT INTO update_receipts (owner, chat, update_id, message_id, callback, expires, intent)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (*key, message_id, callback, now + _RECEIPT_SECONDS, intent))
+            return "pending", intent
+
+    def record_intent(self, key, intent: str) -> None:
+        with self._transaction() as db:
+            changed = db.execute("""
+                UPDATE update_receipts SET intent = ? WHERE owner = ? AND chat = ? AND update_id = ?
+                AND done = 0 AND intent IS NULL
+            """, (intent, *key)).rowcount
+            if changed != 1:
+                raise ValueError("An intent already exists for this update")
+
+    def finish(self, key) -> None:
+        with self._transaction() as db:
+            db.execute("""
+                UPDATE update_receipts SET done = 1, intent = NULL WHERE owner = ? AND chat = ? AND update_id = ?
+            """, key)
+
+    def issue(self, key, intent: str) -> str:
+        token = token_urlsafe(24)
+        now = self._clock()
+        with self._transaction() as db:
+            db.execute("DELETE FROM buttons WHERE expires <= ?", (now,))
+            if db.execute("SELECT COUNT(*) FROM buttons").fetchone()[0] >= _BUTTON_LIMIT:
+                raise StoreFull("Telegram confirmation state is full")
+            db.execute("""
+                INSERT INTO buttons (token, owner, chat, issued_by, expires, intent) VALUES (?, ?, ?, ?, ?, ?)
+            """, (token, *key, now + _BUTTON_SECONDS, intent))
+        return token
+
+    def bind(self, key, token: str, message_id: int) -> None:
+        with self._transaction() as db:
+            changed = db.execute("""
+                UPDATE buttons SET message_id = ? WHERE token = ? AND owner = ? AND chat = ? AND issued_by = ?
+                AND message_id IS NULL AND expires > ?
+            """, (message_id, token, *key, self._clock())).rowcount
+            if changed != 1:
+                raise ValueError("Telegram button cannot be bound")

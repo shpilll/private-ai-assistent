@@ -83,6 +83,48 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_decision_if_match_binds_the_reviewed_proposal_and_replays(self):
+        area = self.create("categories", autonomy_level="L1")
+        first = self.submit(self.scoped(area), title="First", category_id=area)
+        second = self.submit(self.scoped(area), title="Second", category_id=area)
+        path = f"/api/proposals/{first.proposal_id}"
+        tag = self.client.get(path).headers["ETag"]
+        second_tag = self.client.get(f"/api/proposals/{second.proposal_id}").headers["ETag"]
+        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        for headers in ([("If-Match", bad)] for bad in (second_tag, "*", "W/" + tag, tag + ", " + tag)):
+            self.assertEqual(self.client.post(path + "/reject", headers=headers).status_code, 412)
+        self.assertEqual(self.client.post(
+            path + "/reject", headers=[("If-Match", tag), ("If-Match", tag)],
+        ).status_code, 412)
+        self.assertEqual(self.proposal(first.proposal_id)["status"], "pending")
+        approved = self.client.post(path + "/approve", headers={"If-Match": tag})
+        self.assertEqual(approved.status_code, 200, approved.text)
+        replay = self.client.post(path + "/approve", headers={"If-Match": tag})
+        self.assertEqual(replay.json(), approved.json())
+        self.assertEqual(self.client.post(path + "/reject", headers={"If-Match": tag}).status_code, 409)
+        self.assertEqual(self.count(models.Task), 1)
+
+    def test_reviewed_proposal_keeps_dependency_conflict_on_approval(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending = self.submit(self.scoped(area), title="Review", category_id=area)
+        path = f"/api/proposals/{pending.proposal_id}"
+        tag = self.client.get(path).headers["ETag"]
+        self.patch("categories", area, title="Changed dependency")
+        conflict = self.client.post(path + "/approve", headers={"If-Match": tag})
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["status"], "conflict")
+        self.assertEqual(self.count(models.Task), 0)
+
+    def test_reviewed_proposal_refuses_substituted_dependency_snapshot(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending = self.submit(self.scoped(area), title="Review", category_id=area)
+        path = f"/api/proposals/{pending.proposal_id}"
+        tag = self.client.get(path).headers["ETag"]
+        with Session(self.engine) as db, db.begin():
+            db.get(models.Proposal, pending.proposal_id).expected_versions = {}
+        self.assertEqual(self.client.post(path + "/reject", headers={"If-Match": tag}).status_code, 412)
+        self.assertEqual(self.count(models.Task), 0)
+
     def count(self, model, *filters):
         with Session(self.engine) as db:
             return db.scalar(select(func.count()).select_from(model).where(*filters))

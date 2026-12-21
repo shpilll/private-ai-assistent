@@ -344,7 +344,13 @@ class ProposalService:
         row = self._get_proposal(proposal_id)
         return _proposal_view(row, datetime.now(timezone.utc))
 
-    def decide(self, proposal_id: UUID, decision: Decision, *, context: ExecutionContext) -> ProposalView:
+    def get_for_review(self, proposal_id: UUID, *, context: ExecutionContext) -> tuple[ProposalView, str | None]:
+        _require_owner(context)
+        row = self._get_proposal(proposal_id)
+        return _proposal_view(row, datetime.now(timezone.utc)), self._review_tag(row)
+
+    def decide(self, proposal_id: UUID, decision: Decision, *, context: ExecutionContext,
+               if_match: str | None = None) -> ProposalView:
         """Commit a terminal decision together with any approved effect and audit."""
         _require_owner(context)
         if not isinstance(decision, Decision):
@@ -352,6 +358,8 @@ class ProposalService:
         with self.session.begin():
             acquire_core_lock(self.session)
             row = self._get_proposal(proposal_id, lock=True)
+            if if_match is not None and if_match != self._review_tag(row):
+                raise HTTPException(412, "If-Match must be the exact strong ETag for the reviewed proposal")
             if row.status != "pending":
                 return _proposal_view(row, datetime.now(timezone.utc))
 
@@ -411,6 +419,12 @@ class ProposalService:
                 or receipt.proposal_digest != _proposal_digest(row, request_digest=receipt.digest)):
             return None
         return receipt
+
+    def _review_tag(self, row: Proposal) -> str | None:
+        # The immutable seal includes the proposal identity and dependency versions.
+        # Keeping that identity through a terminal decision permits exact replay.
+        receipt = self._sealed_receipt(row)
+        return f'"{receipt.proposal_digest}"' if receipt is not None else None
 
     def _approve_task(self, row: Proposal, receipt: WorkflowReceipt, approver: ExecutionContext) -> None:
         try:
