@@ -217,7 +217,7 @@ def build_report(session: Session, *, start_date: date, end_date: date, now: dat
         'start_date': start_date.isoformat(), 'end_date': end_date.isoformat(), 'timezone': zone.key,
         'tasks': {'completed_in_period': completed, 'open_as_of': sum(counts.get(key, 0) for key in OPEN),
                   'status_counts': counts},
-        'plan': plans, 'deadlines': deadlines, 'upcoming_deadlines': _upcoming(session, cutoff, zone),
+        'plan': plans, 'deadlines': deadlines, 'upcoming_deadlines': _upcoming(session, now, zone),
         'activity': activity.model_dump(mode='json', exclude={'completed_task_count'}),
         'learning': _learning(session, start_date, end_date),
         'goals': _progress(session, Goal, goal_link, cutoff),

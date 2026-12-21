@@ -134,6 +134,17 @@ class ReportTests(unittest.TestCase):
             self.assertIsNone(report["productivity"]["score"])
             self.assertEqual(report["plan"]["planned_tasks"], 0)
 
+    def test_past_period_has_upcoming_deadlines_relative_to_report_time(self):
+        now = datetime(2026, 3, 13, 16, tzinfo=UTC)
+        self.db.add_all([
+            Task(id=931, title='Already due', due_date=date(2026, 3, 10), created_at=CREATED),
+            Task(id=932, title='Upcoming next week', due_date=date(2026, 3, 17), created_at=CREATED),
+        ])
+        self.db.commit()
+        report = self.service().build_report(self.db, start_date=date(2026, 3, 2), end_date=DAY, now=now)
+        self.assertEqual([task['id'] for task in report['upcoming_deadlines']], [932])
+        self.assertEqual(report['start_date'], '2026-03-02')
+
     def configure_formula(self, formula):
         _, etag = get_settings_view(self.db)
         replace_settings(self.db, AutomationConfig(productivity_formula=formula), etag)
