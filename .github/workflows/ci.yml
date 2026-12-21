@@ -17,7 +17,7 @@ jobs:
           token="$(python3 -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')"
           echo "::add-mask::$token"
           echo "LIFEOS_OWNER_TOKEN=$token" >> "$GITHUB_ENV"
-      - name: Build the web app, migrate the database, and wait for readiness
+      - name: Build the API, migrate the database, and wait for readiness
         run: docker compose --env-file .env.example up --build -d --wait
       - name: Run the test suite
         run: docker compose --env-file .env.example exec -T api python -m unittest discover -s tests -v

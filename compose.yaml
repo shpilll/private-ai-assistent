@@ -10,9 +10,17 @@ x-app-env: &app_env
   OPENROUTER_EMBEDDING_MODEL: ${OPENROUTER_EMBEDDING_MODEL:-nvidia/nemotron-3.5-embed-1b:free}
   OPENROUTER_CHAT_MODEL: ${OPENROUTER_CHAT_MODEL:-openrouter/free}
 
+x-logging: &bounded_logs
+  driver: json-file
+  options:
+    max-size: ${LIFEOS_LOG_MAX_SIZE:-10m}
+    max-file: ${LIFEOS_LOG_MAX_FILES:-3}
+
 services:
   db:
     image: pgvector/pgvector:pg16
+    restart: ${LIFEOS_RESTART_POLICY:-unless-stopped}
+    logging: *bounded_logs
     environment: *database
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -24,10 +32,10 @@ services:
 
   api:
     image: ${COMPOSE_PROJECT_NAME}-api:latest
+    restart: ${LIFEOS_RESTART_POLICY:-unless-stopped}
+    logging: *bounded_logs
     build:
       context: ./backend
-      additional_contexts:
-        frontend: ./frontend
     environment:
       <<: *app_env
       LIFEOS_OWNER_TOKEN: ${LIFEOS_OWNER_TOKEN:-}
@@ -47,7 +55,7 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
-    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log"]
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/health/ready', timeout=3).close()"]
       interval: 5s
@@ -57,6 +65,8 @@ services:
   indexer:
     image: ${COMPOSE_PROJECT_NAME}-api:latest
     pull_policy: never
+    restart: ${LIFEOS_RESTART_POLICY:-unless-stopped}
+    logging: *bounded_logs
     environment: *app_env
     command: ["python", "-m", "app.rag.worker"]
     depends_on:
@@ -66,6 +76,8 @@ services:
   automation:
     image: ${COMPOSE_PROJECT_NAME}-api:latest
     pull_policy: never
+    restart: ${LIFEOS_RESTART_POLICY:-unless-stopped}
+    logging: *bounded_logs
     profiles: ["automation"]
     environment:
       <<: *database
@@ -101,7 +113,8 @@ services:
     volumes:
       - telegram_state:/state
       - telegram_models:/models/whisper:ro
-    restart: "on-failure:3"
+    restart: ${LIFEOS_TELEGRAM_RESTART_POLICY:-on-failure:3}
+    logging: *bounded_logs
 
 volumes:
   postgres_data:

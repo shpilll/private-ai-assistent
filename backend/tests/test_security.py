@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -25,12 +24,9 @@ class OwnerBoundaryTests(unittest.TestCase):
         deleted = self.http.delete(path, headers={**self.bearer, "If-Match": read.headers["ETag"]})
         self.assertEqual(deleted.status_code, 204)
 
-    def test_personal_routes_docs_and_static_require_owner(self):
-        assets = ["/" + path.relative_to("static").as_posix()
-                  for path in Path("static/assets").glob("*") if path.is_file()]
-        self.assertTrue(assets, "Expected compiled static assets")
+    def test_personal_routes_and_docs_require_owner(self):
         routes = [("GET", path) for path in [
-            "/", "/index.html", *assets, "/docs", "/docs/oauth2-redirect", "/redoc",
+            "/", "/docs", "/docs/oauth2-redirect", "/redoc",
             "/openapi.json", "/api/categories", "/api/projects", "/api/goals",
             "/api/tasks", "/api/notes", "/api/documents", "/api/chats",
             "/api/documents/00000000-0000-0000-0000-000000000000/content",
@@ -77,7 +73,8 @@ class OwnerBoundaryTests(unittest.TestCase):
 
     def test_browser_basic_and_api_bearer_login(self):
         basic = ("owner", self.token)
-        self.assertEqual(self.http.get("/", auth=basic).status_code, 200)
+        self.assertEqual(self.http.get("/", auth=basic).status_code, 404)
+        self.assertEqual(self.http.get("/index.html", auth=basic).status_code, 404)
         self.assertEqual(self.http.get("/docs", auth=basic).status_code, 200)
         self.assertEqual(self.http.get("/openapi.json", headers=self.bearer).status_code, 200)
         self.assertEqual(self.http.get("/", auth=("other", self.token)).status_code, 401)

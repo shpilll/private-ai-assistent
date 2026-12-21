@@ -1,10 +1,8 @@
 from contextlib import asynccontextmanager
 import logging
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from app.chat.routes import router as chat_router
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -103,7 +101,3 @@ def ready(request: Request) -> dict[str, str]:
     if not installed:
         raise HTTPException(503, "Vector extension missing")
     return {"status": "ready"}
-
-
-if Path("static/index.html").is_file():
-    app.mount("/", StaticFiles(directory="static", html=True), name="chat-ui")
