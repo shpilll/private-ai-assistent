@@ -33,7 +33,7 @@ def run_indexer(provider: Embeddings):
                     index_source(store, source, provider)
                     busy = True
         except SQLAlchemyError:
-            logging.exception("Index database unavailable")
+            logging.error("Index database unavailable")
             time.sleep(5)
         if not busy:
             time.sleep(2)

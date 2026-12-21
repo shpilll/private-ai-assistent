@@ -85,6 +85,12 @@ async def invalid_reference(request: Request, exc: InvalidReference):
     return JSONResponse({"detail": "Linked record does not exist"}, status_code=422)
 
 
+@app.exception_handler(SQLAlchemyError)
+async def database_unavailable(request: Request, exc: SQLAlchemyError):
+    logger.error("Database request failed")
+    return JSONResponse({"detail": "Database unavailable"}, status_code=503)
+
+
 @app.get("/health/live", tags=["health"])
 def live() -> dict[str, str]:
     return {"status": "alive"}
@@ -96,7 +102,7 @@ def ready(request: Request) -> dict[str, str]:
         with request.app.state.engine.connect() as connection:
             installed = vector_installed(connection)
     except SQLAlchemyError as exc:
-        logger.exception("Database readiness check failed")
+        logger.error("Database readiness check failed")
         raise HTTPException(503, "Database unavailable") from exc
     if not installed:
         raise HTTPException(503, "Vector extension missing")

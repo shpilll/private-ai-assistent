@@ -20,7 +20,7 @@ def database_url() -> URL:
 
 
 def make_engine():
-    return create_engine(database_url(), pool_pre_ping=True, connect_args={"connect_timeout": 3})
+    return create_engine(database_url(), pool_pre_ping=True, hide_parameters=True, connect_args={"connect_timeout": 3})
 
 
 def vector_installed(connection: Connection) -> bool:
