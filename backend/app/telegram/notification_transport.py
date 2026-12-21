@@ -11,7 +11,7 @@ from app.telegram.state import Store
 
 _TEXT = {
     'morning': 'Утренний черновик плана готов. Открыть: /plan {id}',
-    'adaptation': 'Предложение об изменении плана #{id} ждёт решения. Открыть: /pending',
+    'adaptation': 'Предложение по плану #{id} ждёт решения. Открыть: /pending',
     'evening': 'Вечерний отчёт готов. Открыть: /report {id}',
     'weekly': 'Недельный отчёт готов. Открыть: /report {id}',
     'deadline_reminder': 'Приближается срок задачи. Открыть: /task {id}',
@@ -19,6 +19,12 @@ _TEXT = {
     'review_reminder': 'Пора повторить учебную тему. Открыть: /topic {id}',
     'notice': 'Новое уведомление LifeOS.',
 }
+
+
+def notification_text(kind: str, entity_id: int | None) -> str:
+    if kind not in _TEXT or type(entity_id) is not int or entity_id < 1:
+        return _TEXT['notice']
+    return _TEXT[kind].format(id=entity_id)
 
 
 class DeliveryRejected(Exception):
@@ -49,7 +55,7 @@ class NotificationTransport:
             return False
 
         try:
-            await self._send(_TEXT[claim.kind].format(id=claim.entity_id))
+            await self._send(notification_text(claim.kind, claim.entity_id))
         except DeliveryRejected:
             delivered = False
         else:

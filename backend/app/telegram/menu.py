@@ -3,11 +3,13 @@
 from datetime import UTC, date, datetime, timedelta
 import json
 import re
+from unicodedata import category
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.telegram.client import BackendUnavailable
 from app.telegram.ingress import Intent
+from app.telegram.notification_transport import notification_text
 
 
 MENU_LABELS = (('Задачи', 'План и календарь'), ('Согласования', 'Статистика'), ('Обучение', 'Отчёты'))
@@ -30,7 +32,7 @@ _HELP = ('LifeOS\nВыберите раздел в меню.\n\n'
          '/add название — новая задача\n/status ID статус — изменить статус\n'
          '/timer start ID или /timer stop — таймер\n'
          '/export набор начало конец формат — файл\n'
-         '/schedule — расписание, /notify on или off — доставка\n'
+         '/inbox — уведомления, /schedule — расписание, /notify on или off — доставка\n'
          '/ai режим сообщение — auto, conversation, query или command')
 
 
@@ -69,16 +71,12 @@ def _date(value):
         raise MenuInputError('Проверьте указанную дату.') from None
 
 
-def _snapshot(data):
-    if isinstance(data, dict):
-        return {display(key): _snapshot(value) for key, value in data.items()}
-    if isinstance(data, list):
-        return [_snapshot(value) for value in data]
-    return display(data) if isinstance(data, str) else data
-
-
 def _pretty(data):
-    return json.dumps(_snapshot(data), ensure_ascii=False, indent=2)
+    rendered = json.dumps(data, ensure_ascii=False, indent=2)
+    # Escape characters that can reorder or hide text after JSON has escaped literal backslashes.
+    return ''.join(json.dumps(char, ensure_ascii=True)[1:-1]
+                   if category(char) in {'Cf', 'Cs', 'Zl', 'Zp'} or '\x7f' <= char <= '\x9f' else char
+                   for char in rendered)
 
 
 def _clock_time(raw, zone):
@@ -128,6 +126,7 @@ class Menu:
             '/status': self.status, '/today': self.today, '/plan': self.plan, '/pending': self.pending, '/timer': self.timer,
             '/stats': self.stats, '/learning': self.learning, '/reports': self.reports, '/report': self.report,
             '/export': self.export, '/schedule': self.schedule, '/notify': self.notify, '/ai': self.ai,
+            '/inbox': self.inbox,
         }.get(command)
         try:
             if handler is not None:
@@ -265,7 +264,8 @@ class Menu:
             draft = await self._read(session, f'/api/plans/{day}/revisions/{revision}')
             if draft.headers.get('etag') != payload.get('etag') or draft.json()['id'] != proposal['target_id']:
                 return await self.send('Черновик изменился. Откройте /pending для нового согласования.')
-            review = {'action': 'Активировать план', 'date': day, 'revision': revision, 'items': draft.json()['items']}
+            review = {'action': 'Активировать план', 'plan_id': draft.json()['id'], 'date': day,
+                      'revision': revision, 'items': draft.json()['items']}
         text = f"Согласование · {display(proposal['reason'])}\n{_pretty(review)}"
         tag = response.headers.get('etag')
         if tag is None:
@@ -303,6 +303,13 @@ class Menu:
         reports = [f"/report {row['entity_id']} · {row['kind']}" for row in inbox
                    if row.get('entity_type') == 'automation_report']
         await self.send('\n'.join(reports[:15]) if reports else 'Сохранённых отчётов пока нет.')
+
+    async def inbox(self, session, params):
+        items = (await self._read(session, '/api/notifications', params={'limit': 12})).json()
+        states = {'pending': 'ожидает доставки', 'done': 'доставлено', 'failed': 'ошибка доставки', 'skipped': 'пропущено'}
+        rows = [f"#{item['id']} · {states.get(item['state'], '')}\n"
+                f"{notification_text(item['kind'], item['entity_id'])}" for item in items]
+        await self.send(limit_text('\n\n'.join(rows)) if rows else 'Уведомлений пока нет.')
 
     async def report(self, session, params):
         saved = (await self._read(session, f'/api/automation/reports/{_id(params)}')).json()

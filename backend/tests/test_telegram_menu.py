@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 
-from app.telegram.menu import Menu
+from app.telegram.menu import Menu, _pretty
 
 
 class MenuTests(unittest.IsolatedAsyncioTestCase):
@@ -73,3 +73,19 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
                 await self.menu.text(command, self.session)
                 self.api.read.assert_awaited_once_with(path, params=None)
                 self.assertIn('Точное напоминание', self.send.await_args.args[0])
+
+    def test_preview_json_distinguishes_directional_controls_from_literal_escapes(self):
+        controlled = {'title': 'SQL\u202eопасно'}
+        literal = {'title': r'SQL\u202eопасно'}
+        one, two = _pretty(controlled), _pretty(literal)
+        self.assertNotEqual(one, two)
+        self.assertNotIn('\u202e', one)
+        self.assertEqual((json.loads(one), json.loads(two)), (controlled, literal))
+
+    async def test_inbox_opens_reminders_without_delivery_opt_in(self):
+        self.api.read.return_value = httpx.Response(200, json=[
+            {'id': 42, 'kind': 'event_reminder', 'entity_id': 9, 'state': 'pending'},
+        ])
+        await self.menu.text('/inbox', self.session)
+        self.api.read.assert_awaited_once_with('/api/notifications', params={'limit': 12})
+        self.assertIn('/event 9', self.send.await_args.args[0])

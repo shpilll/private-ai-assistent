@@ -16,6 +16,7 @@ from app.telegram.whisper import WhisperProvider
 
 
 _LOG = logging.getLogger(__name__)
+_UNCERTAIN = 'Не удалось подтвердить результат. Проверьте текущие данные в /menu перед повтором.'
 _VOICE_ERRORS = {
     'disabled': 'Голосовой ввод выключен. Напишите сообщение текстом.',
     'limit': 'Аудио превышает лимит 90 секунд или 2 МиБ.',
@@ -154,6 +155,9 @@ class TelegramRunner:
         outcome = await self.ingress.handle(event, None if event.callback_query else handle_message)
         if outcome.status == 'unauthorized':
             return
+        if outcome.status == 'uncertain' and not event.callback_query:
+            await send(_UNCERTAIN)
+            return
         result = outcome.value if outcome.status == 'handled' else None
         if event.callback_query:
             reply = 'Готово.'
@@ -161,6 +165,8 @@ class TelegramRunner:
                 reply = 'Кнопка устарела. Откройте /pending или повторите запрос.'
             elif outcome.status == 'duplicate':
                 reply = 'Уже обработано.'
+            elif outcome.status == 'uncertain':
+                reply = _UNCERTAIN
             elif getattr(result, 'status_code', 200) >= 400:
                 reply = 'Действие устарело или недоступно. Откройте /pending или повторите запрос.'
             await telegram_call(lambda: self.bot.answer_callback_query(raw.callback_query.id, text=reply,
@@ -180,6 +186,7 @@ class TelegramRunner:
 
     async def poll(self):
         offset, delay = None, 1
+        failed_update, failures = None, 0
         while True:
             try:
                 updates = await telegram_call(lambda: self.bot.get_updates(
@@ -191,7 +198,16 @@ class TelegramRunner:
                     # The successful request has already acknowledged the previous batch.
                     offset = None
                 for update in updates:
-                    await self.handle(update)
+                    try:
+                        await self.handle(update)
+                    except (TelegramTransient, StoreFull):
+                        if failed_update != update.update_id:
+                            failed_update, failures = update.update_id, 0
+                        failures += 1
+                        if failures < 3:
+                            raise
+                        _LOG.warning('An update exhausted retries in Telegram or adapter storage.')
+                    failed_update, failures = None, 0
                     offset = update.update_id + 1
                 delay = 1
             except (BackendUnavailable, TelegramTransient, StoreFull) as error:

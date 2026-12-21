@@ -1,4 +1,6 @@
 import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -6,7 +8,9 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.telegram.client import BackendUnavailable
-from app.telegram.runner import TelegramRunner, update_envelope
+from app.telegram.ingress import Ingress, OwnerIdentity
+from app.telegram.runner import TelegramRunner, TelegramTransient, update_envelope
+from app.telegram.state import Store
 from app.telegram.voice import VoiceProcessor
 
 
@@ -40,6 +44,15 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_not_awaited()
         bot.answer_callback_query.assert_not_awaited()
 
+    async def test_uncertain_update_instructs_owner_to_check_result(self):
+        runner = TelegramRunner(SimpleNamespace(id=33), SimpleNamespace(
+            handle=AsyncMock(return_value=SimpleNamespace(status='uncertain', value=None)),
+        ), voice=None)
+        runner.send = AsyncMock(return_value=4)
+        raw = SimpleNamespace(update_id=1, message=message(), callback_query=None)
+        await runner.handle(raw)
+        self.assertIn('Проверьте', runner.send.await_args.args[1])
+
     async def test_empty_successful_poll_clears_acknowledged_offset(self):
         bot = SimpleNamespace(id=33, get_updates=AsyncMock(side_effect=[
             [SimpleNamespace(update_id=8)], [], asyncio.CancelledError,
@@ -60,6 +73,38 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 await runner.poll()
         sleep.assert_awaited_once_with(1)
         self.assertEqual([call.kwargs['offset'] for call in bot.get_updates.await_args_list], [None, None, 9])
+
+    async def test_repeated_telegram_failure_does_not_block_the_next_update(self):
+        failing, later = SimpleNamespace(update_id=8), SimpleNamespace(update_id=9)
+        batch = [failing, later]
+        bot = SimpleNamespace(id=33, get_updates=AsyncMock(side_effect=[batch, batch, batch, asyncio.CancelledError]))
+        runner = TelegramRunner(bot, None, voice=None)
+        runner.handle = AsyncMock(side_effect=[TelegramTransient(), TelegramTransient(), TelegramTransient(), None])
+        with patch('app.telegram.runner.asyncio.sleep', new_callable=AsyncMock):
+            with self.assertRaises(asyncio.CancelledError):
+                await runner.poll()
+        self.assertEqual(runner.handle.await_args.args, (later,))
+        self.assertEqual(bot.get_updates.await_args.kwargs['offset'], 10)
+
+    async def test_backend_outage_still_allows_later_local_delivery_toggle(self):
+        failing, later = message(), message(message_id=4)
+        failing.text, later.text = '/add SQL', '/notify off'
+        batch = [SimpleNamespace(update_id=index, message=msg, callback_query=None)
+                 for index, msg in enumerate((failing, later), 8)]
+        bot = SimpleNamespace(id=33, get_updates=AsyncMock(side_effect=[batch, batch, batch, asyncio.CancelledError]))
+        backend = SimpleNamespace(apply=AsyncMock(side_effect=BackendUnavailable()))
+        with TemporaryDirectory() as work:
+            state = Store(Path(work) / 'adapter.sqlite3')
+            state.set_enabled(True)
+            runner = TelegramRunner(bot, Ingress(OwnerIdentity(7, 7), state, backend), voice=None, delivery=state)
+            runner.send = AsyncMock(return_value=6)
+            with patch('app.telegram.runner.asyncio.sleep', new_callable=AsyncMock):
+                with self.assertRaises(asyncio.CancelledError):
+                    await runner.poll()
+            self.assertFalse(state.enabled())
+        self.assertEqual(backend.apply.await_count, 3)
+        self.assertIn('Проверьте', runner.send.await_args_list[0].args[1])
+        self.assertEqual(bot.get_updates.await_args.kwargs['offset'], 10)
 
     async def test_delivery_waits_for_a_successful_poll(self):
         runner = TelegramRunner(SimpleNamespace(id=33), None, voice=None)
