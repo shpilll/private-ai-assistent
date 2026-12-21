@@ -10,10 +10,10 @@ LifeOS is a single-owner, backend-first assistant. Each phase has its own accept
 | 3 · Scheduling and daily planning | Date-aware events, explicit unknown availability, deterministic capacity and ranking, editable drafts and owner-approved revisions. Acceptance includes stale approval conflicts, plans surviving restart, and plan edits preserving tasks and deadlines. See the [Phase 3 API and design](lifeos/phase3.md) and [upgrade and rollback runbook](lifeos/migration-phase3.md). |
 | 4 · Assistant orchestration and memory | Opt-in assistant modes, bounded read tools, typed previews, owner-authorized atomic commands, durable replay, and explicit memory. Advanced chat context is temporary. See the [Phase 4 API contract](lifeos/phase4.md), [upgrade and rollback runbook](lifeos/migration-phase4.md), and [release verification](lifeos/phase4-verification.md). |
 | 5 · Activity and learning tracker | Manual time and timers, topic status, explicit evidence and actual versus estimated time. Learning progress requires distinct input. See the [Phase 5 contract](lifeos/phase5.md) and [upgrade and rollback runbook](lifeos/migration-phase5.md). |
-| 6 · Scheduler and reports | Durable jobs and delivery retries, reminders, daily and weekly reports, adaptation proposals and exports. Duplicate triggers have one effect. |
+| 6 · Scheduler and reports | Durable jobs and delivery retries, reminders, daily and weekly reports, adaptation proposals and exports. See the [Phase 6 contract](lifeos/phase6.md) and [upgrade and recovery runbook](lifeos/migration-phase6.md). |
 | 7 · Telegram adapter | Allowlisted owner, commands and buttons without AI, bounded text and voice input, versioned approval and proactive delivery. |
 | 8 · Deployment | VPS Compose, secure secrets and networking, tested recovery, operational health and logs, and a one-week pilot. |
 | 9 · Controlled research | On-demand or scheduled search with provider budgets, deduplication and explicit memory saves. |
 | 10 · Telegram Mini App | Calendar, tasks and analytics on the authenticated API with Telegram `initData` verification. |
 
-Phases 0 through 5 are implemented in `dev`. Phase 6 is the next planned phase. Follow the [development workflow](../AGENTS.md) in the original repository checkout.
+See [PROJECT_STATE.md](../PROJECT_STATE.md) for the current release baseline and [AGENTS.md](../AGENTS.md) for the development workflow in the original repository checkout.

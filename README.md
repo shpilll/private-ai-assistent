@@ -8,8 +8,9 @@ A single-user workspace for turning personal notes into answers and tasks. Uploa
 
 ## Run locally
 
-**Upgrading an existing installation?** If the database is on `0015_owner_action_proposals`, follow the [Phase 5 upgrade and rollback runbook](docs/lifeos/migration-phase5.md) before launching the new API. For earlier revisions, start with the runbook for your current database and work forward through each phase. The API applies migrations automatically at startup.
+**Upgrading an existing installation?** If the database is on `0018_learning_records`, follow the [Phase 6 upgrade and recovery runbook](docs/lifeos/migration-phase6.md) before launching the new API. For earlier revisions, start with the runbook for your current database and work forward through each phase. The API applies migrations automatically at startup.
 
+- `0015_owner_action_proposals` · [Phase 5 upgrade](docs/lifeos/migration-phase5.md)
 - `0012_plan_proposals` · [Phase 4 upgrade](docs/lifeos/migration-phase4.md)
 - `0009_proposal_snapshot` · [Phase 3 upgrade](docs/lifeos/migration-phase3.md)
 - `0006_lifeos_core` · [Phase 2 upgrade](docs/lifeos/migration-phase2.md)
@@ -101,6 +102,7 @@ The [Swagger UI](http://127.0.0.1:8000/docs) includes request schemas and lets y
 | Run one legacy agent turn | `POST /api/agent/run` accepts `{"message":"Show my tasks"}` and returns the reply and tool results, with an empty `confirmations` array. Use `POST /api/agent/confirmations/{action_id}` with `{"confirm":true}` or `{"confirm":false}` only to resolve an existing legacy request. |
 | Use the Phase 4 assistant | Select an explicit mode on the API, review typed previews, and send owner-selected actions to the structured command endpoint. See the [API contract and examples](docs/lifeos/phase4.md). |
 | Record actual work and learning | Use `/api/activities`, `/api/activity-timer`, and `/api/learning` for time, evidence, and review tasks. See the [Phase 5 API contract and examples](docs/lifeos/phase5.md). |
+| Schedule personal reviews and export data | Configure the optional worker in `/api/automation/settings`, read the inbox at `/api/notifications`, and use `/api/analytics` or `/api/export/{dataset}` for reports. See the [Phase 6 API and worker guide](docs/lifeos/phase6.md). |
 | Manage schedules and plans | Choose an IANA zone at `/api/schedule/settings`. Record commitments at `/api/events` and availability at `/api/availability`. Read `/api/schedule` and draft, revise and review plans at `/api/plans/{local_date}`. See the [Phase 3 API contract and example](docs/lifeos/phase3.md). |
 | Review and decide on proposals | `GET /api/proposals` lists task, plan, and reviewed owner-action proposals. `GET /api/proposals/{id}` reads one. After review, the owner can `POST` to `/{id}/approve` or `/{id}/reject` under `/api/proposals`. See the [Phase 2 policy and API contract](docs/lifeos/phase2.md). |
 

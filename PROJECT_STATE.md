@@ -4,9 +4,8 @@ LifeOS is a personal, single-owner, backend-first assistant. Development uses th
 
 ## Current baseline
 
-- Phases 0–5 are published. Phase 5 release commit `3daa8ab` passed 349 tests on a clean PostgreSQL Compose stand with an empty LLM key.
-- Schema head `0018_learning_records`. Upgrade from `0015_owner_action_proposals` and recovery on the pinned Phase 4 image were rehearsed on synthetic restores.
-- Phase 6, scheduler and reports, is the next planned phase. See the [roadmap](docs/ROADMAP.md).
+- Phase 6 code baseline `8b31b44` passed 387 tests on a fresh PostgreSQL Compose stand with an empty LLM key. The separate worker survived a restart without duplicating a report or notification. See [release verification](docs/lifeos/phase6-verification.md).
+- Schema head `0020_scheduled_plan_proposals`. Upgrade from `0018_learning_records` and recovery on the pinned Phase 5 image were rehearsed on synthetic restores. See the [upgrade and recovery guide](docs/lifeos/migration-phase6.md).
 
 ## Decisions and constraints
 
@@ -15,9 +14,11 @@ LifeOS is a personal, single-owner, backend-first assistant. Development uses th
 - Core business endpoints work with an empty LLM key. Long-term memory and learning evidence require explicit owner input. A learning record can preserve the current assessment, and completing a task leaves its linked topic's assessment unchanged.
 - The activity ledger stores measured or explicitly reported time. Unknown duration stays unknown, and the active timer survives API restarts. Local dates and UTC instants retain separate meanings.
 - Development and release checks use disposable Compose projects and synthetic data. The owner's installation, PostgreSQL volume, and private settings stay outside development checks.
+- Phase 6 uses a separate opt-in worker that shares PostgreSQL and the API image. Scheduled plan changes use the existing owner approval path. Reports are deterministic and score only with an owner-configured formula and sufficient recorded data.
 
 ## Reference
 
 - [Owner core API](docs/lifeos/core.md) and [policy and approvals](docs/lifeos/phase2.md)
 - [Scheduling and planning](docs/lifeos/phase3.md) and [assistant and memory](docs/lifeos/phase4.md)
 - [Activity and learning API](docs/lifeos/phase5.md), [upgrade and rollback](docs/lifeos/migration-phase5.md), and [release verification](docs/lifeos/phase5-verification.md)
+- [Automation, analytics, and export API](docs/lifeos/phase6.md) and the [roadmap](docs/ROADMAP.md)
