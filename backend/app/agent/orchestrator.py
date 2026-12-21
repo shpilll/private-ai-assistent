@@ -1,7 +1,5 @@
 """Trusted mode selection and event adapter for advanced assistant turns."""
 
-import os
-import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from time import monotonic
@@ -16,7 +14,7 @@ from app.agent.service import PREPARE, agent_events
 from app.agent.tools import ToolIssue
 from app.policy import ExecutionContext, Origin
 from app.scheduling.service import ScheduleService
-from app.security import OWNER_TOKEN_ENV
+from app.security import configured_secret_redactor
 
 
 class AssistantMode(StrEnum):
@@ -45,28 +43,6 @@ _PREVIEW = (
 )
 
 
-def _redactor():
-    values = {os.getenv(key) for key in (OWNER_TOKEN_ENV, "POSTGRES_PASSWORD", "OPENROUTER_API_KEY")}
-    credentials = sorted((value for value in values if value), key=len, reverse=True)
-    pattern = re.compile("|".join(map(re.escape, credentials))) if credentials else None
-    mask = "[redacted]" if pattern is None or pattern.search("[redacted]") is None else ""
-
-    def clean(value, *, keys=False):
-        if pattern is None:
-            return value
-        if isinstance(value, str):
-            redacted = pattern.sub(mask, value)
-            # A replacement can form a new credential where it meets adjacent text.
-            return mask if pattern.search(redacted) else redacted
-        if isinstance(value, (tuple, list)):
-            return [clean(item, keys=keys) for item in value]
-        if isinstance(value, dict):
-            return {(clean(key) if keys else key): clean(item, keys=keys) for key, item in value.items()}
-        return value
-
-    return clean
-
-
 def _utc_now():
     return datetime.now(UTC)
 
@@ -77,7 +53,7 @@ def assistant_events(prompt, caller, engine, embeddings, history=(), *, mode, co
     mode = AssistantMode(mode)
     if not isinstance(context, ExecutionContext) or context.origin is not Origin.OWNER_HTTP:
         raise ValueError("An authenticated owner context is required for an advanced turn")
-    clean = _redactor()
+    clean = configured_secret_redactor()
 
     def setup():
         system = _SYSTEM + _MODE_INSTRUCTIONS[mode]

@@ -2,6 +2,7 @@ import base64
 from binascii import Error
 from hmac import compare_digest
 import os
+import re
 from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
@@ -14,6 +15,29 @@ from app.policy import ExecutionContext, Origin, _issue_owner_context
 OWNER_TOKEN_ENV = "LIFEOS_OWNER_TOKEN"
 PUBLIC_HEALTH_PATHS = {"/health/live", "/health/ready"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def configured_secret_redactor():
+    """Make a literal-value redactor from the application's configured credentials."""
+    values = {os.getenv(key) for key in (OWNER_TOKEN_ENV, "POSTGRES_PASSWORD", "OPENROUTER_API_KEY")}
+    credentials = sorted((value for value in values if value), key=len, reverse=True)
+    pattern = re.compile("|".join(map(re.escape, credentials))) if credentials else None
+    mask = "[redacted]" if pattern is None or pattern.search("[redacted]") is None else ""
+
+    def clean(value, *, keys=False):
+        if pattern is None:
+            return value
+        if isinstance(value, str):
+            redacted = pattern.sub(mask, value)
+            # A replacement can form a new credential where it meets adjacent text.
+            return mask if pattern.search(redacted) else redacted
+        if isinstance(value, (tuple, list)):
+            return [clean(item, keys=keys) for item in value]
+        if isinstance(value, dict):
+            return {(clean(key) if keys else key): clean(item, keys=keys) for key, item in value.items()}
+        return value
+
+    return clean
 
 
 def authenticated_scheme(request: Request, token: bytes) -> str | None:
