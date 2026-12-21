@@ -11,7 +11,7 @@ LifeOS is a single-owner, backend-first assistant. Each phase has its own accept
 | 4 · Assistant orchestration and memory | Opt-in assistant modes, bounded read tools, typed previews, owner-authorized atomic commands, durable replay, and explicit memory. Advanced chat context is temporary. See the [Phase 4 API contract](lifeos/phase4.md), [upgrade and rollback runbook](lifeos/migration-phase4.md), and [release verification](lifeos/phase4-verification.md). |
 | 5 · Activity and learning tracker | Manual time and timers, topic status, explicit evidence and actual versus estimated time. Learning progress requires distinct input. See the [Phase 5 contract](lifeos/phase5.md) and [upgrade and rollback runbook](lifeos/migration-phase5.md). |
 | 6 · Scheduler and reports | Durable jobs and delivery retries, reminders, daily and weekly reports, adaptation proposals and exports. See the [Phase 6 contract](lifeos/phase6.md) and [upgrade and recovery runbook](lifeos/migration-phase6.md). |
-| 7 · Telegram adapter | Allowlisted owner, commands and buttons without AI, bounded text and voice input, versioned approval and proactive delivery. |
+| 7 · Telegram adapter | Owner-only private chat, manual commands, exact confirmations, optional local voice input, and outbox delivery. See the [Telegram setup guide](lifeos/phase7.md). |
 | 8 · Deployment | VPS Compose, secure secrets and networking, tested recovery, operational health and logs, and a one-week pilot. |
 | 9 · Controlled research | On-demand or scheduled search with provider budgets, deduplication and explicit memory saves. |
 | 10 · Telegram Mini App | Calendar, tasks and analytics on the authenticated API with Telegram `initData` verification. |
