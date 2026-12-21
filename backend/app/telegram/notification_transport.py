@@ -14,9 +14,9 @@ _TEXT = {
     'adaptation': 'Предложение об изменении плана #{id} ждёт решения. Открыть: /pending',
     'evening': 'Вечерний отчёт готов. Открыть: /report {id}',
     'weekly': 'Недельный отчёт готов. Открыть: /report {id}',
-    'deadline_reminder': 'Приближается срок задачи #{id}. Задачи: /tasks',
-    'event_reminder': 'Приближается событие #{id}. Календарь на сегодня: /today',
-    'review_reminder': 'Пора повторить учебную тему #{id}. Учёба: /learning',
+    'deadline_reminder': 'Приближается срок задачи. Открыть: /task {id}',
+    'event_reminder': 'Приближается событие. Открыть: /event {id}',
+    'review_reminder': 'Пора повторить учебную тему. Открыть: /topic {id}',
     'notice': 'Новое уведомление LifeOS.',
 }
 

@@ -291,6 +291,43 @@ class AutomationTests(unittest.TestCase):
         row = self.client.get(f'/api/notifications/{row_id}').json()
         self.assertEqual((row['state'], row['attempts']), ('done', 2))
 
+    def test_notification_bot_links_each_reminder_to_its_exact_record(self):
+        from app.automation.delivery import enqueue_notification
+        from app.telegram.client import BackendClient
+        from app.telegram.notification_transport import NotificationTransport
+        from app.telegram.state import Store
+
+        with Session(self.engine) as session, session.begin():
+            for kind, entity_type, entity_id in (
+                ('deadline_reminder', 'task', 301),
+                ('event_reminder', 'event', 302),
+                ('review_reminder', 'learning_topic', 303),
+            ):
+                enqueue_notification(session, kind=kind, key=kind, entity_type=entity_type,
+                                     entity_id=entity_id, payload={}, expires_at=TTL)
+        shown = []
+
+        async def send(text):
+            shown.append(text)
+
+        async def deliver(path):
+            token = owner_headers()['Authorization'].removeprefix('Bearer ')
+            backend = BackendClient('http://testserver', token, transport=httpx.ASGITransport(app=app))
+            try:
+                store = Store(path)
+                store.set_enabled(True)
+                bot = NotificationTransport(backend, store, send)
+                for _ in range(3):
+                    self.assertTrue(await bot.deliver_one())
+                self.assertFalse(await bot.deliver_one())
+            finally:
+                await backend.close()
+
+        with TemporaryDirectory() as temp_dir, patch('app.automation.routes.datetime', wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            asyncio.run(deliver(Path(temp_dir) / 'bot.sqlite3'))
+        self.assertEqual([text[text.index('/'):] for text in shown], ['/task 301', '/event 302', '/topic 303'])
+
     def test_notification_bot_retries_known_rejection_without_exposing_unsafe_reference(self):
         from app.automation.delivery import enqueue_notification
         from app.automation.models import Notification
