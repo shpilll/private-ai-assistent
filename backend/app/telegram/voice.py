@@ -38,6 +38,9 @@ class _BoundedDownload:
             raise VoiceError('limit')
         return self.file.write(data)
 
+    def flush(self) -> None:
+        self.file.flush()
+
 
 class VoiceProcessor:
     def __init__(self, transcribe: Transcriber | None, *, download_timeout: float = 25,

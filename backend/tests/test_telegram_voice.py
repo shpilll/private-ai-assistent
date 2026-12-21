@@ -18,6 +18,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
 
         async def download(target):
             target.write(b'voice-fixture')
+            target.flush()
 
         text = await VoiceProcessor(transcribe).process(VoiceInput(5, 13), download)
         self.assertEqual(text, 'Сегодня я изучал SQL.')
