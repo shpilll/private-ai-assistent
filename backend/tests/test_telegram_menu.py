@@ -60,3 +60,16 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
         self.api.read.assert_awaited_once_with('/api/export/tasks', params={'format': 'csv', 'offset': 50})
         self.send_file.assert_awaited_once_with('lifeos-tasks.csv', b'synthetic,csv\n')
         self.assertIn('/export tasks csv offset=100', self.send.await_args.args[0])
+
+    async def test_reminder_reference_opens_exact_record_without_a_date_window_or_page(self):
+        for command, path in (('/event 42', '/api/events/42'), ('/task 42', '/api/tasks/42'),
+                              ('/topic 42', '/api/learning/topics/42')):
+            with self.subTest(command=command):
+                self.api.read.reset_mock()
+                self.api.read.return_value = httpx.Response(200, json={
+                    'id': 42, 'title': 'Точное напоминание', 'status': 'scheduled',
+                    'start_at': '2026-12-27T09:00:00Z',
+                })
+                await self.menu.text(command, self.session)
+                self.api.read.assert_awaited_once_with(path, params=None)
+                self.assertIn('Точное напоминание', self.send.await_args.args[0])

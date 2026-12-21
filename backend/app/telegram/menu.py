@@ -17,6 +17,11 @@ DATASETS = {'tasks', 'calendar', 'plans', 'activity', 'learning', 'analytics'}
 FORMATS = {'json': 'json', 'csv': 'csv', 'markdown': 'md'}
 STATUSES = {'inbox', 'todo', 'in_progress', 'waiting', 'deferred', 'done', 'cancelled'}
 MODES = {'auto', 'conversation', 'query', 'command'}
+_REFERENCES = {
+    '/task': ('/api/tasks', (('status', 'Статус'), ('due_at', 'Дедлайн'), ('due_date', 'Дата дедлайна'))),
+    '/event': ('/api/events', (('status', 'Статус'), ('start_at', 'Начало'), ('end_at', 'Конец'))),
+    '/topic': ('/api/learning/topics', (('status', 'Статус'), ('next_review_on', 'Следующее повторение'))),
+}
 SCHEDULE_OPTIONS = {'enabled', 'adaptation_enabled', 'morning_time', 'evening_time', 'weekly_time',
                     'weekly_weekday', 'deadline_lead_minutes', 'event_lead_minutes', 'review_lead_minutes',
                     'date_reminder_time'}
@@ -124,10 +129,12 @@ class Menu:
             '/stats': self.stats, '/learning': self.learning, '/reports': self.reports, '/report': self.report,
             '/export': self.export, '/schedule': self.schedule, '/notify': self.notify, '/ai': self.ai,
         }.get(command)
-        if handler is None:
-            return await self.send('Неизвестная команда. Откройте /menu.')
         try:
-            return await handler(session, params.strip())
+            if handler is not None:
+                return await handler(session, params.strip())
+            if command in _REFERENCES:
+                return await self.reference(session, params.strip(), command)
+            return await self.send('Неизвестная команда. Откройте /menu.')
         except MenuInputError as error:
             return await self.send(str(error))
 
@@ -162,6 +169,13 @@ class Menu:
         response = await self._read(session, '/api/tasks', params={'limit': 30})
         rows = [f"#{row['id']} · {display(row['title'])} · {row['status']}" for row in response.json()]
         await self.send(limit_text('Задачи\n' + '\n'.join(rows)) if rows else 'Список задач пуст.')
+
+    async def reference(self, session, params, command):
+        path, fields = _REFERENCES[command]
+        record = (await self._read(session, f'{path}/{_id(params)}')).json()
+        lines = [f"#{record['id']} · {display(record['title'])}"]
+        lines.extend(f'{label}: {display(record[field])}' for field, label in fields if record.get(field) is not None)
+        await self.send(limit_text('\n'.join(lines)))
 
     async def add(self, session, params):
         if not 1 <= len(params) <= 200:
