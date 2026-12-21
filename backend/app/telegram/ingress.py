@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from app.agent.commands import CommandRequest
 from app.automation.schemas import AutomationConfig
-from app.telegram.client import BackendClient
+from app.telegram.client import BackendClient, BackendUnavailable
 from app.telegram.state import Store
 
 
@@ -134,7 +134,7 @@ def _require_tag(tag: str) -> str:
 
 @dataclass(frozen=True)
 class Outcome:
-    status: Literal["unauthorized", "stale", "duplicate", "handled"]
+    status: Literal["unauthorized", "stale", "duplicate", "handled", "uncertain"]
     value: object = field(default=None, repr=False)
 
 
@@ -198,17 +198,26 @@ class Ingress:
             return Outcome("stale")
         key = (self._identity.user_id, self._identity.chat_id, update.update_id)
         async with self._lock:
-            status, intent = self._store.begin(key, message_id=update.message_id, callback=callback)
+            status, intent, last_attempt = self._store.begin(key, message_id=update.message_id, callback=callback)
             if status != "pending":
                 return Outcome(status)
-            value = None
-            if intent is not None:
-                value = await self._backend.apply(**json.loads(intent))
-            elif handler is not None:
-                session = Session(self._store, self._backend, key)
-                try:
-                    value = await handler(session)
-                finally:
-                    session._active = False
+            try:
+                value = await self._dispatch(key, intent, handler)
+            except BackendUnavailable:
+                if not last_attempt:
+                    raise
+                self._store.finish(key)
+                return Outcome("uncertain")
             self._store.finish(key)
             return Outcome("handled", value)
+
+    async def _dispatch(self, key, intent: str | None, handler: Handler | None):
+        if intent is not None:
+            return await self._backend.apply(**json.loads(intent))
+        if handler is not None:
+            session = Session(self._store, self._backend, key)
+            try:
+                return await handler(session)
+            finally:
+                session._active = False
+        return None

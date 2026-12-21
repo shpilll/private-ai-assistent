@@ -5,6 +5,9 @@ import re
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
+
+from app.automation.schemas import AutomationConfig, SettingsView
 
 
 _API_PATH = re.compile(r"/api(?:/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)+")
@@ -51,7 +54,23 @@ class BackendClient:
 
     async def apply(self, *, method: str, path: str, body: dict, if_match: str | None) -> httpx.Response:
         headers = {} if if_match is None else {"If-Match": if_match}
-        return await self._request(method, path, headers=headers, json=body)
+        response = await self._request(method, path, headers=headers, json=body)
+        if response.status_code == 412 and method == "PUT" and path == "/api/automation/settings":
+            # A transmitted PUT can consume its own precondition even if its response was lost.
+            current = await self.read(path)
+            if current.status_code == 200 and self._settings_match(current, body):
+                return current
+        return response
+
+    @staticmethod
+    def _settings_match(response: httpx.Response, body: dict) -> bool:
+        try:
+            current = SettingsView.model_validate_json(response.content)
+            desired = AutomationConfig.model_validate(body)
+        except ValidationError:
+            return False
+        return (SettingsView.model_fields.keys() <= current.model_fields_set
+                and current.model_dump(exclude={"version"}) == desired.model_dump())
 
     async def _request(self, method: str, path: str, *, deadline: float = 15, **kwargs) -> httpx.Response:
         if not _API_PATH.fullmatch(path):

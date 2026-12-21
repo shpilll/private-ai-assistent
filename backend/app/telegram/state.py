@@ -10,6 +10,7 @@ _RECEIPT_SECONDS = 48 * 60 * 60
 _BUTTON_SECONDS = 10 * 60
 _RECEIPT_LIMIT = 4096
 _BUTTON_LIMIT = 128
+_ATTEMPT_LIMIT = 3
 
 
 class StoreFull(Exception):
@@ -65,9 +66,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS update_receipts (
                     owner INTEGER NOT NULL, chat INTEGER NOT NULL, update_id INTEGER NOT NULL,
                     message_id INTEGER, callback TEXT, expires REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0,
-                    intent TEXT, PRIMARY KEY (owner, chat, update_id)
+                    intent TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (owner, chat, update_id)
                 )
             """)
+            if not any(column[1] == "attempts" for column in db.execute("PRAGMA table_info(update_receipts)")):
+                db.execute("ALTER TABLE update_receipts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS buttons (
                     token TEXT PRIMARY KEY, owner INTEGER NOT NULL, chat INTEGER NOT NULL,
@@ -77,13 +80,24 @@ class Store:
             db.execute("DELETE FROM buttons WHERE expires <= ?", (now,))
             db.execute("DELETE FROM update_receipts WHERE expires <= ?", (now,))
             previous = db.execute("""
-                SELECT message_id, callback, done, intent FROM update_receipts
+                SELECT message_id, callback, done, intent, attempts FROM update_receipts
                 WHERE owner = ? AND chat = ? AND update_id = ?
             """, key).fetchone()
             if previous is not None:
-                if previous[:2] != (message_id, callback):
-                    return "stale", None
-                return ("duplicate" if previous[2] else "pending"), previous[3]
+                saved_message, saved_callback, done, intent, attempts = previous
+                if (saved_message, saved_callback) != (message_id, callback):
+                    return "stale", None, False
+                if done:
+                    return "duplicate", None, False
+                if attempts >= _ATTEMPT_LIMIT:
+                    # The last attempt started before a crash. Its effect is unknown.
+                    self._finish(db, key)
+                    return "uncertain", None, False
+                db.execute("""
+                    UPDATE update_receipts SET attempts = attempts + 1
+                    WHERE owner = ? AND chat = ? AND update_id = ?
+                """, key)
+                return "pending", intent, attempts + 1 == _ATTEMPT_LIMIT
 
             if db.execute("SELECT COUNT(*) FROM update_receipts").fetchone()[0] >= _RECEIPT_LIMIT:
                 raise StoreFull("Telegram state is full")
@@ -93,14 +107,14 @@ class Store:
                     SELECT intent FROM buttons WHERE token = ? AND owner = ? AND chat = ? AND message_id = ?
                 """, (callback, owner, chat, message_id)).fetchone()
                 if button is None:
-                    return "stale", None
+                    return "stale", None, False
                 intent = button[0]
                 db.execute("DELETE FROM buttons WHERE token = ?", (callback,))
             db.execute("""
-                INSERT INTO update_receipts (owner, chat, update_id, message_id, callback, expires, intent)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO update_receipts (owner, chat, update_id, message_id, callback, expires, intent, attempts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
             """, (*key, message_id, callback, now + _RECEIPT_SECONDS, intent))
-            return "pending", intent
+            return "pending", intent, False
 
     def record_intent(self, key, intent: str) -> None:
         with self._transaction() as db:
@@ -113,9 +127,13 @@ class Store:
 
     def finish(self, key) -> None:
         with self._transaction() as db:
-            db.execute("""
-                UPDATE update_receipts SET done = 1, intent = NULL WHERE owner = ? AND chat = ? AND update_id = ?
-            """, key)
+            self._finish(db, key)
+
+    @staticmethod
+    def _finish(db, key) -> None:
+        db.execute("""
+            UPDATE update_receipts SET done = 1, intent = NULL WHERE owner = ? AND chat = ? AND update_id = ?
+        """, key)
 
     def issue(self, key, intent: str) -> str:
         token = token_urlsafe(24)

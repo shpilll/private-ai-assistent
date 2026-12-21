@@ -22,6 +22,7 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
         self.calls = []
         self.requests = []
         self.drop_response = False
+        self.interrupt_response = False
 
         def backend(request):
             self.requests.append(request)
@@ -30,6 +31,8 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
             if self.drop_response:
                 self.drop_response = False
                 raise httpx.ReadError("sensitive provider context", request=request)
+            if self.interrupt_response:
+                raise asyncio.CancelledError()
             return httpx.Response(200, json={"accepted": True})
 
         self.client = BackendClient("http://api:8000", "synthetic-token", transport=httpx.MockTransport(backend))
@@ -120,6 +123,105 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual((await self.open_ingress().handle(self.update(1))).status, "duplicate")
         self.assertNotIn(b"Original wording", self.path.read_bytes())
+
+    async def test_retry_exhaustion_survives_restart_and_allows_later_updates(self):
+        from app.telegram.client import BackendUnavailable
+        from app.telegram.ingress import Intent
+
+        async def send(session):
+            return await session.execute(Intent.command([
+                {"operation": "create_task", "data": {"title": "Original wording"}},
+            ]))
+
+        event = self.update(1, message_id=456)
+        for _ in range(2):
+            self.drop_response = True
+            with self.assertRaises(BackendUnavailable):
+                await self.open_ingress().handle(event, send)
+
+        self.assertEqual((await self.open_ingress().handle(self.update(1, message_id=457))).status, "stale")
+        self.drop_response = True
+        self.assertEqual((await self.open_ingress().handle(event, send)).status, "uncertain")
+        self.assertEqual((await self.open_ingress().handle(event, send)).status, "duplicate")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.calls[1:], [self.calls[0]] * 2)
+        self.assertNotIn(b"Original wording", self.path.read_bytes())
+
+        async def local_preference(session):
+            return "delivery turned off"
+
+        next_update = await self.open_ingress().handle(self.update(2), local_preference)
+        self.assertEqual((next_update.status, next_update.value), ("handled", "delivery turned off"))
+
+    async def test_settings_lost_response_is_success_only_when_complete_state_matches(self):
+        from app.automation.schemas import AutomationConfig
+        from app.telegram.client import BackendClient, BackendUnavailable
+        from app.telegram.ingress import Ingress, Intent
+        from app.telegram.state import Store
+
+        tag = '"' + "a" * 64 + '"'
+        for scenario, expected in enumerate((200, 412, None), start=10):
+            current = AutomationConfig().model_dump()
+            effects = []
+            calls = []
+
+            def backend(request):
+                calls.append(request)
+                if request.method == "GET":
+                    if expected is None:
+                        return httpx.Response(503)
+                    return httpx.Response(200, json={**current, "version": 2})
+                if not effects:
+                    current.update(json.loads(request.content))
+                    effects.append(current.copy())
+                    if expected == 412:
+                        current["weekly_weekday"] = 4
+                    raise httpx.ReadError("lost PUT response", request=request)
+                return httpx.Response(412)
+
+            client = BackendClient("http://api:8000", "synthetic-token", transport=httpx.MockTransport(backend))
+            self.addAsyncCleanup(client.close)
+
+            async def save(session):
+                return await session.execute(Intent.settings({"enabled": True}, tag))
+
+            update = self.update(scenario)
+            with self.assertRaises(BackendUnavailable):
+                await Ingress(self.owner, Store(self.path), client).handle(update, save)
+            restarted = Ingress(self.owner, Store(self.path), client)
+            if expected is None:
+                with self.assertRaises(BackendUnavailable):
+                    await restarted.handle(update)
+                self.assertEqual((await restarted.handle(update)).status, "uncertain")
+                self.assertEqual([request.method for request in calls], ["PUT", "PUT", "GET", "PUT", "GET"])
+            else:
+                result = await restarted.handle(update)
+                self.assertEqual((result.status, result.value.status_code), ("handled", expected))
+                self.assertEqual([request.method for request in calls], ["PUT", "PUT", "GET"])
+            self.assertEqual([request.headers["If-Match"] for request in calls[:2]], [tag, tag])
+            self.assertEqual(len(effects), 1)
+
+    async def test_interrupted_final_attempt_is_not_resent_on_restart(self):
+        from app.telegram.client import BackendUnavailable
+        from app.telegram.ingress import Intent
+
+        async def send(session):
+            return await session.execute(Intent.command([
+                {"operation": "create_task", "data": {"title": "Original wording"}},
+            ]))
+
+        event = self.update(1)
+        for _ in range(2):
+            self.drop_response = True
+            with self.assertRaises(BackendUnavailable):
+                await self.ingress.handle(event, send)
+        self.interrupt_response = True
+        with self.assertRaises(asyncio.CancelledError):
+            await self.ingress.handle(event, send)
+
+        self.assertEqual((await self.open_ingress().handle(event)).status, "uncertain")
+        self.assertEqual((await self.open_ingress().handle(event)).status, "duplicate")
+        self.assertEqual(len(self.calls), 3)
 
     async def test_concurrent_duplicate_messages_call_handler_once(self):
         invoked = []
