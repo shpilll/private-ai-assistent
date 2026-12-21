@@ -1,13 +1,17 @@
 """Owner-only automation configuration, jobs, and notification metadata."""
 
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.automation.delivery import claim_delivery, finish_delivery
 from app.automation.models import AutomationJob, AutomationReport, Notification
-from app.automation.schemas import AutomationConfig, JobView, NotificationView, ReportView, SettingsView
+from app.automation.schemas import (
+    AutomationConfig, JobView, NotificationClaim, NotificationFinish, NotificationView, ReportView, SettingsView,
+)
 from app.automation.service import get_settings_view, replace_settings
 from app.knowledge.routes import session_for_request
 from app.security import owner_execution
@@ -18,6 +22,10 @@ Database = Annotated[Session, Depends(session_for_request)]
 Limit = Annotated[int, Query(ge=1, le=200)]
 Before = Annotated[int | None, Query(ge=1, le=2147483647)]
 RecordId = Annotated[int, Path(ge=1, le=2147483647)]
+_DELIVERY_ENTITIES = {
+    'morning': 'daily_plan', 'adaptation': 'daily_plan', 'evening': 'automation_report', 'weekly': 'automation_report',
+    'deadline_reminder': 'task', 'event_reminder': 'event', 'review_reminder': 'learning_topic',
+}
 
 
 @router.get('/automation/settings')
@@ -68,6 +76,34 @@ def stored_report(record_id: RecordId, session: Database) -> ReportView:
 @router.get('/notifications')
 def notifications(session: Database, limit: Limit = 50, before_id: Before = None) -> list[NotificationView]:
     return _list(session, Notification, limit, before_id)
+
+
+@router.post('/notifications/claim', response_model=NotificationClaim,
+             responses={204: {'description': 'No notification ready'}})
+def claim_notification(session: Database) -> NotificationClaim | Response:
+    with session.begin():
+        claim = claim_delivery(session, datetime.now(UTC))
+        if claim is None:
+            return Response(status_code=204)
+        message = claim.message
+        kind, entity_id = 'notice', None
+        expected = _DELIVERY_ENTITIES.get(message.kind)
+        if expected and message.entity_type == expected and message.entity_id is not None and message.entity_id > 0:
+            kind, entity_id = message.kind, message.entity_id
+        return NotificationClaim(id=message.id, kind=kind, entity_id=entity_id,
+                                 attempt=claim.attempt, lease_until=claim.lease_until)
+
+
+@router.post('/notifications/finish', status_code=204)
+def finish_notification(finish: NotificationFinish, session: Database) -> Response:
+    with session.begin():
+        now = datetime.now(UTC)
+        if finish.lease_until <= now or not finish_delivery(
+            session, record_id=finish.id, attempt=finish.attempt, lease_until=finish.lease_until,
+            delivered=finish.delivered, finished_at=now,
+        ):
+            raise HTTPException(409, 'Notification claim is no longer current')
+    return Response(status_code=204)
 
 
 @router.get('/notifications/{record_id}')

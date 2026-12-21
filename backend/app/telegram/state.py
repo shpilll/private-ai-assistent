@@ -32,6 +32,31 @@ class Store:
         finally:
             db.close()
 
+    @staticmethod
+    def _ensure_delivery_preferences(db):
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS notification_preferences (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+            )
+        """)
+
+    def enabled(self) -> bool:
+        with self._transaction() as db:
+            self._ensure_delivery_preferences(db)
+            row = db.execute("SELECT enabled FROM notification_preferences WHERE id = 1").fetchone()
+        return row is not None and row[0] == 1
+
+    def set_enabled(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("Notification preference must be a boolean")
+        with self._transaction() as db:
+            self._ensure_delivery_preferences(db)
+            db.execute("""
+                INSERT INTO notification_preferences (id, enabled) VALUES (1, ?)
+                ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled
+            """, (int(enabled),))
+
     def begin(self, key, *, message_id, callback):
         owner, chat, _ = key
         now = self._clock()

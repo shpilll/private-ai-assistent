@@ -3,7 +3,9 @@
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
+
+from app.automation.models import MAX_ATTEMPTS
 
 
 ClockTime = Annotated[str, Field(pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$')]
@@ -70,6 +72,35 @@ class NotificationView(WorkView):
     entity_type: str | None
     entity_id: int | None
     created_at: datetime
+
+
+DeliveryId = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
+DeliveryKind = Literal[
+    'morning', 'adaptation', 'evening', 'weekly', 'deadline_reminder', 'event_reminder', 'review_reminder', 'notice',
+]
+
+
+class NotificationFence(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    id: DeliveryId
+    attempt: Annotated[int, Field(strict=True, ge=1, le=MAX_ATTEMPTS)]
+    lease_until: AwareDatetime
+
+
+class NotificationClaim(NotificationFence):
+    kind: DeliveryKind
+    entity_id: DeliveryId | None
+
+    @model_validator(mode='after')
+    def require_reference_for_known_kind(self):
+        if (self.kind == 'notice') != (self.entity_id is None):
+            raise ValueError('Invalid notification reference')
+        return self
+
+
+class NotificationFinish(NotificationFence):
+    delivered: StrictBool
 
 
 class ReportView(BaseModel):

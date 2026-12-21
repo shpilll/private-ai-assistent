@@ -1,10 +1,15 @@
+import asyncio
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
@@ -169,6 +174,164 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('private', response.text)
         self.assertEqual(response.json()['entity_id'], 2)
+
+    def test_owner_notification_http_uses_exact_live_fence_and_server_retry_clock(self):
+        from app.automation.delivery import enqueue_notification
+
+        with Session(self.engine) as session, session.begin():
+            row = enqueue_notification(session, kind='weekly', key='private-report-key',
+                                       entity_type='automation_report', entity_id=8,
+                                       payload={'private': 'private-report-payload'}, expires_at=TTL)
+            row_id = row.id
+        claim_path, finish_path = '/api/notifications/claim', '/api/notifications/finish'
+        unauthorized = {'Authorization': 'Bearer unauthorized'}
+        self.assertEqual(self.client.post(claim_path, headers=unauthorized).status_code, 401)
+        self.assertEqual(self.client.post(finish_path, headers=unauthorized, json={}).status_code, 401)
+        with patch('app.automation.routes.datetime', wraps=datetime, create=True) as clock:
+            clock.now.return_value = NOW
+            response = self.client.post(claim_path)
+            self.assertEqual(response.status_code, 200, response.text)
+            claim = response.json()
+            self.assertEqual(claim, {'id': row_id, 'kind': 'weekly', 'entity_id': 8, 'attempt': 1,
+                                     'lease_until': '2026-12-18T00:05:00Z'})
+            self.assertEqual(self.client.post(claim_path).status_code, 204)
+            fence = {key: claim[key] for key in ('id', 'attempt', 'lease_until')}
+            finish = dict(fence, delivered=False)
+            self.assertEqual(self.client.post(finish_path, json=dict(finish, delivered='false')).status_code, 422)
+            self.assertEqual(self.client.post(finish_path, json=dict(finish, attempt=2)).status_code, 409)
+            self.assertEqual(self.client.post(finish_path, json=dict(
+                finish, lease_until='2026-12-18T00:05:01Z')).status_code, 409)
+            clock.now.return_value = NOW + timedelta(minutes=2)
+            self.assertEqual(self.client.post(finish_path, json=finish).status_code, 204)
+            self.assertEqual(self.client.post(finish_path, json=finish).status_code, 409)
+            clock.now.return_value = NOW + timedelta(minutes=2, seconds=59)
+            self.assertEqual(self.client.post(claim_path).status_code, 204)
+            clock.now.return_value = NOW + timedelta(minutes=3)
+            self.assertEqual(self.client.post(claim_path).json()['attempt'], 2)
+            self.assertEqual(self.client.post(finish_path, json=dict(fence, delivered=True)).status_code, 409)
+            clock.now.return_value = NOW + timedelta(minutes=8)
+            self.assertEqual(self.client.post(finish_path, json=dict(
+                finish, attempt=2, lease_until='2026-12-18T00:08:00Z', delivered=True)).status_code, 409)
+            self.assertEqual(self.client.post(claim_path).json()['attempt'], 3)
+        row = self.client.get(f'/api/notifications/{row_id}').json()
+        self.assertEqual((row['state'], row['attempts']), ('pending', 3))
+
+    def test_notification_bot_recovers_ambiguous_show_and_persists_opt_in(self):
+        from app.automation.delivery import enqueue_notification
+        from app.telegram import notification_transport
+        from app.telegram.client import BackendClient
+        from app.telegram.state import Store
+
+        with Session(self.engine) as session, session.begin():
+            row = enqueue_notification(session, kind='weekly', key='one-report', entity_type='automation_report',
+                                       entity_id=47, payload={'command': '/status 1 done'}, expires_at=TTL)
+            row_id = row.id
+        requests = []
+        connections = [0]
+
+        @event.listens_for(self.engine, 'checkout')
+        def check_out(*args):
+            connections[0] += 1
+
+        @event.listens_for(self.engine, 'checkin')
+        def check_in(*args):
+            connections[0] -= 1
+
+        async def record(scope, receive, send):
+            requests.append((scope['method'], scope['path']))
+            await app(scope, receive, send)
+
+        transport = httpx.ASGITransport(app=record)
+        shown = []
+
+        async def ambiguous(text):
+            self.assertEqual(connections[0], 0)
+            shown.append(text)
+            raise TimeoutError
+
+        async def sent(text):
+            self.assertEqual(connections[0], 0)
+            shown.append(text)
+
+        async def scenario(path, clock):
+            token = owner_headers()['Authorization'].removeprefix('Bearer ')
+            client = BackendClient('http://testserver', token, transport=transport)
+            try:
+                preferences = Store(path)
+                self.assertFalse(preferences.enabled())
+                bot = notification_transport.NotificationTransport(client, preferences, ambiguous)
+                self.assertFalse(await bot.deliver_one())
+                self.assertEqual(requests, [])
+                preferences.set_enabled(True)
+                with self.assertRaises(TimeoutError):
+                    await bot.deliver_one()
+                self.assertEqual(requests, [('POST', '/api/notifications/claim')])
+                restarted = Store(path)
+                self.assertTrue(restarted.enabled())
+                bot = notification_transport.NotificationTransport(client, restarted, sent)
+                self.assertFalse(await bot.deliver_one())
+                clock.now.return_value = NOW + timedelta(minutes=5)
+                self.assertTrue(await bot.deliver_one())
+                self.assertFalse(await bot.deliver_one())
+                restarted.set_enabled(False)
+                self.assertFalse(Store(path).enabled())
+            finally:
+                await client.close()
+
+        with TemporaryDirectory() as temp_dir, patch('app.automation.routes.datetime', wraps=datetime,
+                                                     create=True) as clock:
+            clock.now.return_value = NOW
+            asyncio.run(scenario(Path(temp_dir) / 'bot.sqlite3', clock))
+        self.assertEqual(len(shown), 2)
+        self.assertEqual(shown[0], shown[1])
+        self.assertIn('/report 47', shown[0])
+        self.assertNotIn('/status', shown[0])
+        self.assertEqual([path for method, path in requests if path != '/api/notifications/claim'],
+                         ['/api/notifications/finish'])
+        row = self.client.get(f'/api/notifications/{row_id}').json()
+        self.assertEqual((row['state'], row['attempts']), ('done', 2))
+
+    def test_notification_bot_retries_known_rejection_without_exposing_unsafe_reference(self):
+        from app.automation.delivery import enqueue_notification
+        from app.automation.models import Notification
+        from app.telegram import notification_transport
+        from app.telegram.client import BackendClient
+        from app.telegram.state import Store
+
+        with Session(self.engine) as session, session.begin():
+            row = enqueue_notification(session, kind='morning', key='invalid-reference',
+                                       entity_type='automation_report', entity_id=47,
+                                       payload={'command': '/report 47'}, expires_at=TTL)
+            row_id = row.id
+        shown = []
+
+        async def rejected(text):
+            shown.append(text)
+            raise notification_transport.DeliveryRejected()
+
+        async def scenario(path):
+            token = owner_headers()['Authorization'].removeprefix('Bearer ')
+            client = BackendClient('http://testserver', token, transport=httpx.ASGITransport(app=app))
+            try:
+                preferences = Store(path)
+                preferences.set_enabled(True)
+                bot = notification_transport.NotificationTransport(client, preferences, rejected)
+                self.assertTrue(await bot.deliver_one())
+                self.assertFalse(await bot.deliver_one())
+            finally:
+                await client.close()
+
+        with TemporaryDirectory() as temp_dir, patch('app.automation.routes.datetime', wraps=datetime,
+                                                     create=True) as clock:
+            clock.now.return_value = NOW
+            asyncio.run(scenario(Path(temp_dir) / 'bot.sqlite3'))
+        self.assertEqual(len(shown), 1)
+        self.assertNotIn('/', shown[0])
+        self.assertNotIn('47', shown[0])
+        with Session(self.engine) as session:
+            row = session.get(Notification, row_id)
+            self.assertEqual((row.state, row.attempts, row.lease_until, row.available_at),
+                             ('pending', 1, None, NOW + timedelta(minutes=1)))
 
     def test_delivery_stale_ack_retries_and_expiration(self):
         from app.automation.delivery import LEASE_DURATION, deliver_one, enqueue_notification
