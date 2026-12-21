@@ -72,7 +72,7 @@ def stream_turn(engine, ai, chat_id, data):
     except (ProviderError, ValueError) as exc:
         yield line("error", str(exc))
     except Exception:
-        logger.exception("Chat turn failed")
+        logger.error("Chat turn failed")
         yield line("error", "Не удалось завершить сообщение.")
 
 

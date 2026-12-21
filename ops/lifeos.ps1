@@ -25,6 +25,16 @@ function Invoke-Compose {
     if ($LASTEXITCODE -ne 0) { throw 'Docker Compose failed. Check Docker Desktop and the selected project.' }
 }
 
+function Assert-ProjectVolume($config, $service, [string]$name, [string]$target) {
+    $volume = $config.volumes.$name
+    $mounts = @($service.volumes | Where-Object { $_.target -ceq $target })
+    if ($volume.name -cne "${ProjectName}_$name" -or $volume.external -or $volume.driver_opts -or
+        ($volume.driver -and $volume.driver -cne 'local') -or $mounts.Count -ne 1 -or
+        $mounts[0].type -cne 'volume' -or $mounts[0].source -cne $name -or $mounts[0].read_only) {
+        throw "Use the project-owned $name volume."
+    }
+}
+
 function Assert-LocalConfig {
     # Inspect effective settings, including shell and override precedence, without displaying the JSON.
     $raw = docker compose @compose config --format json 2>$null
@@ -32,12 +42,22 @@ function Assert-LocalConfig {
     $config = $raw | Out-String | ConvertFrom-Json
     if ($config.name -cne $ProjectName) { throw 'Unexpected Compose project.' }
     $services = $config.services
+    if ([bool]$services.automation -ne $Automation.IsPresent -or [bool]$services.telegram -ne $Telegram.IsPresent) {
+        throw 'Use the explicit launcher switches to activate Automation and Telegram.'
+    }
+    if ($config.networks.default.name -cne "${ProjectName}_default" -or $config.networks.default.external) {
+        throw 'Use the selected project-owned default network.'
+    }
+    Assert-ProjectVolume $config $services.db 'postgres_data' '/var/lib/postgresql/data'
     $port = @($services.api.ports)
     if ($port.Count -ne 1 -or $port[0].host_ip -cne '127.0.0.1' -or
         $port[0].target -ne 8000 -or $port[0].protocol -cne 'tcp') { throw 'Publish API port 8000 over IPv4 loopback only.' }
     foreach ($entry in $services.PSObject.Properties) {
         $service = $entry.Value
-        if ($service.network_mode -or ($entry.Name -ne 'api' -and $service.ports)) {
+        $networks = @($service.networks.PSObject.Properties.Name)
+        if ($service.network_mode -or $service.extra_hosts -or $service.links -or $service.networks.default.aliases -or
+            $networks.Count -ne 1 -or $networks[0] -cne 'default' -or
+            ($entry.Name -ne 'api' -and $service.ports)) {
             throw 'Use the Compose network and give only the loopback API a published port.'
         }
         if ($service.logging.driver -ne 'json-file' -or $service.logging.options.'max-size' -notmatch '^[1-9][0-9]*[kmg]$' -or
@@ -47,11 +67,14 @@ function Assert-LocalConfig {
     $db = $services.db.environment
     if ($api.LIFEOS_OWNER_TOKEN -cnotmatch '^[\x21-\x7e]{32,4096}$') { throw 'Set an owner token with at least 32 printable, non-space characters.' }
     if ($db.POSTGRES_PASSWORD.Length -lt 16 -or $db.POSTGRES_PASSWORD -eq 'local-development') { throw 'Set a deployment PostgreSQL password of at least 16 characters.' }
-    if (!$db.POSTGRES_USER -or !$db.POSTGRES_DB) { throw 'Set POSTGRES_USER and POSTGRES_DB.' }
+    if (!$db.POSTGRES_USER -or !$db.POSTGRES_DB -or $db.POSTGRES_HOST_AUTH_METHOD -eq 'trust') {
+        throw 'Set authenticated PostgreSQL database and user configuration.'
+    }
     foreach ($name in @('api','indexer','automation')) {
         if (!$services.$name) { continue }
         $dbClient = $services.$name.environment
-        if ($dbClient.POSTGRES_HOST -cne 'db' -or $dbClient.POSTGRES_DB -cne $db.POSTGRES_DB -or
+        if ($dbClient.POSTGRES_HOST -cne 'db' -or ($dbClient.POSTGRES_PORT -and $dbClient.POSTGRES_PORT -cne '5432') -or
+            $dbClient.POSTGRES_DB -cne $db.POSTGRES_DB -or
             $dbClient.POSTGRES_USER -cne $db.POSTGRES_USER -or $dbClient.POSTGRES_PASSWORD -cne $db.POSTGRES_PASSWORD) {
             throw 'Application services must target the selected PostgreSQL service with matching credentials.'
         }
@@ -65,6 +88,7 @@ function Assert-LocalConfig {
         }
     }
     if ($Telegram) {
+        Assert-ProjectVolume $config $services.telegram 'telegram_state' '/state'
         $bot = $services.telegram.environment
         if ($bot.TELEGRAM_BOT_TOKEN -cnotmatch '^[0-9]{6,16}:[A-Za-z0-9_-]{20,}$' -or
             $bot.TELEGRAM_OWNER_ID -notmatch '^[1-9][0-9]{0,15}$' -or $bot.TELEGRAM_CHAT_ID -notmatch '^[1-9][0-9]{0,15}$') {
