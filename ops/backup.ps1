@@ -10,8 +10,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'backup-common.ps1')
+Assert-ProjectName $ProjectName
 $BackupRoot = Assert-PrivateDirectory $BackupRoot
-$Target = Get-ComposeTarget $ProjectName $EnvFile $OverrideFile
 # Serialize publication and retention in this private directory.
 $LockPath = Join-Path $BackupRoot ".lifeos-backup-$ProjectName.lock"
 if (Test-Path -LiteralPath $LockPath) { Get-SafeItem $LockPath | Out-Null }
@@ -21,7 +21,11 @@ try {
 catch [IO.IOException] {
     throw 'The backup directory is already in use for this project or its lock cannot be opened.'
 }
+$InputStage = $null
+$Target = $null
 try {
+    $InputStage = New-PrivateStage $BackupRoot
+    $Target = Get-ComposeTarget $ProjectName $EnvFile $OverrideFile $InputStage
     $Db = Get-DatabaseContainer $Target
     $DatabaseId = Invoke-Database $Db 'Read database identity' psql @('-XAt', '-v', 'ON_ERROR_STOP=1', '-c',
         'SELECT system_identifier FROM pg_control_system()')
@@ -58,6 +62,7 @@ try {
         Write-DeploymentConfig $Target.model (Join-Path $Snapshot.FullName 'deployment.json')
         $Files = [ordered]@{}
         foreach ($File in Get-ChildItem -LiteralPath $Snapshot.FullName -File) {
+            Protect-SnapshotFile $File
             $Files[$File.Name] = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
         }
         @{
@@ -71,6 +76,7 @@ try {
             postgresImage = $Db.Image
             files = $Files
         } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Snapshot.FullName 'manifest.json')
+        Protect-SnapshotFile (Get-Item -LiteralPath (Join-Path $Snapshot.FullName 'manifest.json'))
         Read-Snapshot $Snapshot.FullName | Out-Null
         $Published = Join-Path $BackupRoot $Name
         [IO.Directory]::Move($Snapshot.FullName, $Published)
@@ -105,5 +111,11 @@ try {
     }
 }
 finally {
-    $Lock.Dispose()
+    try {
+        Close-ComposeInputs $Target
+        if ($InputStage) { Clear-PrivateStage $InputStage }
+    }
+    finally {
+        $Lock.Dispose()
+    }
 }

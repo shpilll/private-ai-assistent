@@ -14,20 +14,24 @@ $Snapshot = Assert-PrivateDirectory $Snapshot
 $Manifest = Read-Snapshot $Snapshot
 if ($Manifest.project -ceq $ProjectName) { throw 'Restore target must be distinct from the source project.' }
 
-$Target = Get-ComposeTarget $ProjectName $EnvFile $OverrideFile
-Assert-FreshTarget $Target
-$Image = $Target.model.services.db.image
-try {
-    Read-DockerObject image $Image | Out-Null
-}
-catch {
-    Invoke-Docker 'Pull the target database image' ($Target.arguments + @('pull', 'db')) | Out-Null
-}
-# A stopped Docker container reserves the target identity across concurrent invocations, including different working directories.
-$Lock = Invoke-Docker 'Reserve restore project' @('create', '--network', 'none', '--name',
-    "$ProjectName-lifeos-restore", '--tmpfs', '/var/lib/postgresql/data', '--entrypoint', '/bin/false', $Image)
 $Stage = $null
+$Target = $null
+$Lock = $null
 try {
+    $StageParent = Assert-PrivateDirectory (Split-Path -Parent $Snapshot)
+    $Stage = New-PrivateStage $StageParent
+    $Target = Get-ComposeTarget $ProjectName $EnvFile $OverrideFile $Stage
+    Assert-FreshTarget $Target
+    $Image = $Target.model.services.db.image
+    try {
+        Read-DockerObject image $Image | Out-Null
+    }
+    catch {
+        Invoke-Docker 'Pull the target database image' ($Target.arguments + @('pull', 'db')) | Out-Null
+    }
+    # A stopped Docker container reserves the target identity across concurrent invocations, including different working directories.
+    $Lock = Invoke-Docker 'Reserve restore project' @('create', '--network', 'none', '--name',
+        "$ProjectName-lifeos-restore", '--tmpfs', '/var/lib/postgresql/data', '--entrypoint', '/bin/false', $Image)
     Assert-FreshTarget $Target $Lock
     $Target.restoreId = [guid]::NewGuid().ToString('N')
     New-RestoreVolume $Target 'postgres_data' | Out-Null
@@ -52,7 +56,6 @@ try {
             throw 'PostgreSQL archive revision differs from the manifest.'
         }
         if ($Manifest.files.Contains('telegram-state.zip')) {
-            $Stage = New-PrivateStage (Split-Path -Parent $Snapshot)
             $Bundle = Join-Path $Stage 'telegram-state.zip'
             Copy-Item -LiteralPath (Join-Path $Snapshot 'telegram-state.zip') -Destination $Bundle
             if ((Get-FileHash -LiteralPath $Bundle -Algorithm SHA256).Hash -ne $Manifest.files['telegram-state.zip']) {
@@ -80,10 +83,11 @@ try {
 }
 finally {
     try {
+        Close-ComposeInputs $Target
         if ($Stage) { Clear-PrivateStage $Stage }
     }
     finally {
-        Invoke-Docker 'Release restore project reservation' @('container', 'rm', '-v', $Lock) | Out-Null
+        if ($Lock) { Invoke-Docker 'Release restore project reservation' @('container', 'rm', '-v', $Lock) | Out-Null }
     }
 }
 

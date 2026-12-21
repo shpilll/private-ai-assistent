@@ -27,6 +27,28 @@ function Get-SafeItem([string]$Path, [switch]$Directory) {
     return $Item
 }
 
+function Assert-PrivateAcl($Item) {
+    if ($IsWindows) {
+        $Acl = Get-Acl -LiteralPath $Item.FullName
+        $Owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $Trusted = @($Me, 'S-1-5-18', 'S-1-5-32-544')
+        if ($Owner -notin $Trusted) { throw 'Backup path must be owned by the current user or a system administrator.' }
+        $Rules = $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        foreach ($Rule in $Rules) {
+            if ($Rule.AccessControlType -eq 'Allow' -and $Rule.IdentityReference.Value -notin ($Trusted + 'S-1-3-0')) {
+                throw 'Backup path grants access to other accounts. Choose a private directory.'
+            }
+        }
+    }
+    else {
+        $OtherPermissions = [IO.UnixFileMode]'GroupRead, GroupWrite, GroupExecute, OtherRead, OtherWrite, OtherExecute'
+        if ([IO.File]::GetUnixFileMode($Item.FullName) -band $OtherPermissions) {
+            throw 'Backup paths must grant access only to their owner.'
+        }
+    }
+}
+
 function Assert-PrivateDirectory([string]$Path) {
     $Item = Get-SafeItem $Path -Directory
     $Relative = [IO.Path]::GetRelativePath($script:Repository, $Item.FullName)
@@ -34,22 +56,15 @@ function Assert-PrivateDirectory([string]$Path) {
         -not $Relative.StartsWith('..' + [IO.Path]::DirectorySeparatorChar)) {
         throw 'Use a private backup directory outside the repository.'
     }
-    if ($IsWindows) {
-        $Owner = (Get-Acl -LiteralPath $Item.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
-        $Me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $Trusted = @($Me, 'S-1-5-18', 'S-1-5-32-544')
-        if ($Owner -notin $Trusted) { throw 'Backup directory must be owned by the current user or a system administrator.' }
-        $Rules = (Get-Acl -LiteralPath $Item.FullName).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        foreach ($Rule in $Rules) {
-            if ($Rule.AccessControlType -eq 'Allow' -and $Rule.IdentityReference.Value -notin ($Trusted + 'S-1-3-0')) {
-                throw 'Backup directory grants access to other accounts. Choose a private directory.'
-            }
-        }
-    }
-    elseif ([IO.File]::GetUnixFileMode($Item.FullName) -band [IO.UnixFileMode]'GroupRead, GroupWrite, GroupExecute, OtherRead, OtherWrite, OtherExecute') {
-        throw 'Backup directory must be private (mode 0700).'
-    }
+    Assert-PrivateAcl $Item
     return $Item.FullName
+}
+
+function Protect-SnapshotFile($Item) {
+    if (-not $IsWindows) {
+        [IO.File]::SetUnixFileMode($Item.FullName, [IO.UnixFileMode]'UserRead, UserWrite')
+    }
+    Assert-PrivateAcl $Item
 }
 
 function New-PrivateStage([string]$Parent) {
@@ -80,42 +95,89 @@ function Read-DockerObject([string]$Kind, [string]$Name) {
     return $Json | ConvertFrom-Json -AsHashtable
 }
 
-function Get-ComposeTarget([string]$Project, [string]$EnvPath, [string]$OverridePath) {
+function Copy-ComposeInput([string]$Source, [string]$Destination) {
+    $SourceFile = Get-SafeItem $Source
+    $Reader = [IO.File]::Open($SourceFile.FullName, 'Open', 'Read', 'Read')
+    try {
+        if ($Reader.Length -gt 1048576) { throw 'Compose input exceeds its size limit.' }
+        $Writer = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+        try {
+            $Reader.CopyTo($Writer)
+        }
+        finally {
+            $Writer.Dispose()
+        }
+    }
+    finally {
+        $Reader.Dispose()
+    }
+    return [IO.File]::Open($Destination, 'Open', 'Read', 'Read')
+}
+
+function Close-ComposeInputs($Target) {
+    foreach ($Handle in $Target.handles) { $Handle.Dispose() }
+}
+
+function Get-ComposeTarget([string]$Project, [string]$EnvPath, [string]$OverridePath, [string]$Stage) {
     Assert-ProjectName $Project
-    $EnvPath = (Get-SafeItem $EnvPath).FullName
-    $Base = @('compose', '--project-name', $Project, '--project-directory', $script:Repository,
-        '--env-file', $EnvPath, '-f', (Join-Path $script:Repository 'compose.yaml'))
-    $Arguments = $Base
-    if ($OverridePath) { $Arguments += @('-f', (Get-SafeItem $OverridePath).FullName) }
-    $Model = (Invoke-Docker 'Resolve Compose project' ($Arguments + @('--profile', '*', 'config', '--format', 'json'))) |
-        ConvertFrom-Json -AsHashtable
-    if ($OverridePath) {
-        $Reference = (Invoke-Docker 'Resolve base Compose project' ($Base + @('--profile', '*', 'config', '--format', 'json'))) |
+    $Handles = [System.Collections.Generic.List[IO.FileStream]]::new()
+    $Subnet = $null
+    try {
+        $EnvFile = Join-Path $Stage 'deployment.env'
+        $Handles.Add((Copy-ComposeInput $EnvPath $EnvFile))
+        $EnvPath = $EnvFile
+        $Base = @('compose', '--project-name', $Project, '--project-directory', $script:Repository,
+            '--env-file', $EnvPath, '-f', (Join-Path $script:Repository 'compose.yaml'))
+        $Arguments = $Base
+        if ($OverridePath) {
+            $Request = Join-Path $Stage 'requested-override.yaml'
+            $Handles.Add((Copy-ComposeInput $OverridePath $Request))
+            $Arguments += @('-f', $Request)
+        }
+        $Model = (Invoke-Docker 'Resolve Compose project' ($Arguments + @('--profile', '*', 'config', '--format', 'json'))) |
             ConvertFrom-Json -AsHashtable
-        if ($Model.networks.default.ipam.Count -gt 0) {
-            $Ipam = $Model.networks.default.ipam
-            if ($Ipam.Count -ne 1 -or $Ipam.config.Count -ne 1 -or $Ipam.config[0].Count -ne 1 -or
-                $Ipam.config[0].subnet -cnotmatch '^[0-9.]+/[0-9]{1,2}$') {
-                throw 'Override must specify only an IPv4 subnet on the default network.'
+        if ($OverridePath) {
+            $Reference = (Invoke-Docker 'Resolve base Compose project' ($Base + @('--profile', '*', 'config', '--format', 'json'))) |
+                ConvertFrom-Json -AsHashtable
+            if ($Model.networks.default.ipam.Count -gt 0) {
+                $Ipam = $Model.networks.default.ipam
+                if ($Ipam.Count -ne 1 -or $Ipam.config.Count -ne 1 -or $Ipam.config[0].Count -ne 1 -or
+                    $Ipam.config[0].subnet -cnotmatch '^[0-9.]+/[0-9]{1,2}$') {
+                    throw 'Override must specify only an IPv4 subnet on the default network.'
+                }
+                $Subnet = $Ipam.config[0].subnet
+                $Model.networks.default.Remove('ipam')
+                $Reference.networks.default.Remove('ipam')
             }
-            $Model.networks.default.Remove('ipam')
-            $Reference.networks.default.Remove('ipam')
+            if (($Model | ConvertTo-Json -Depth 50 -Compress) -cne ($Reference | ConvertTo-Json -Depth 50 -Compress)) {
+                throw 'Override may only select the default network subnet.'
+            }
         }
-        if (($Model | ConvertTo-Json -Depth 50 -Compress) -cne ($Reference | ConvertTo-Json -Depth 50 -Compress)) {
-            throw 'Override may only select the default network subnet.'
+        # Never pass the caller's YAML to a mutating command, even indirectly through an include.
+        $Arguments = $Base
+        if ($Subnet) {
+            $NetworkFile = Join-Path $Stage 'network-only.json'
+            @{ networks = @{ default = @{ ipam = @{ config = @(@{ subnet = $Subnet }) } } } } |
+                ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $NetworkFile
+            $Handles.Add([IO.File]::Open($NetworkFile, 'Open', 'Read', 'Read'))
+            $Arguments += @('-f', $NetworkFile)
         }
-    }
-    if ($Model.name -cne $Project -or $Model.networks.default.name -cne "${Project}_default") {
-        throw 'Unexpected Compose project or network identity.'
-    }
-    foreach ($Volume in @('postgres_data', 'telegram_state', 'telegram_models')) {
-        $Spec = $Model.volumes[$Volume]
-        if ($Spec.name -cne "${Project}_$Volume" -or $Spec.external -or $Spec.driver_opts -or
-            ($Spec.driver -and $Spec.driver -cne 'local')) {
-            throw 'Unexpected Compose volume definition.'
+        if ($Model.name -cne $Project -or $Model.networks.default.name -cne "${Project}_default") {
+            throw 'Unexpected Compose project or network identity.'
         }
+        foreach ($Volume in @('postgres_data', 'telegram_state', 'telegram_models')) {
+            $Spec = $Model.volumes[$Volume]
+            if ($Spec.name -cne "${Project}_$Volume" -or $Spec.external -or $Spec.driver_opts -or
+                ($Spec.driver -and $Spec.driver -cne 'local')) {
+                throw 'Unexpected Compose volume definition.'
+            }
+        }
+        return @{ arguments = $Arguments; model = $Model; project = $Project; handles = $Handles }
     }
-    return @{ arguments = $Arguments; model = $Model; project = $Project }
+    catch {
+        foreach ($Handle in $Handles) { $Handle.Dispose() }
+        throw
+    }
 }
 
 function Get-ProjectVolume([string]$Project, [string]$Volume, [switch]$Optional, [string]$RestoreId) {
@@ -200,7 +262,9 @@ function Write-DeploymentConfig($Model, [string]$Destination) {
 
 function Read-Snapshot([string]$Path) {
     $Path = Assert-PrivateDirectory $Path
-    $ManifestPath = (Get-SafeItem (Join-Path $Path 'manifest.json')).FullName
+    $ManifestFile = Get-SafeItem (Join-Path $Path 'manifest.json')
+    Assert-PrivateAcl $ManifestFile
+    $ManifestPath = $ManifestFile.FullName
     if ((Get-Item -LiteralPath $ManifestPath).Length -gt 16384) { throw 'Manifest exceeds its size limit.' }
     $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json -AsHashtable
     if ($Manifest.format -isnot [long] -or $Manifest.format -ne 1 -or
@@ -230,6 +294,7 @@ function Read-Snapshot([string]$Path) {
     }
     foreach ($Name in $Manifest.files.Keys) {
         $File = Get-SafeItem (Join-Path $Path $Name)
+        Assert-PrivateAcl $File
         if ($Manifest.files[$Name] -cnotmatch '^[0-9A-Fa-f]{64}$' -or
             (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash -ne $Manifest.files[$Name]) {
             throw "Checksum mismatch for $Name."

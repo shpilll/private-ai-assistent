@@ -39,10 +39,10 @@ try {
         }
     }
 
-    function Assert-Refused([string]$Project, [string]$Expected) {
+    function Assert-Refused([string]$Project, [string]$Expected, [string]$OverridePath) {
         $message = ''
         try {
-            & $restore -ProjectName $Project -EnvFile $envFile -Snapshot $snapshot
+            & $restore -ProjectName $Project -EnvFile $envFile -Snapshot $snapshot -OverrideFile $OverridePath
         }
         catch {
             $message = $_.Exception.Message
@@ -53,6 +53,11 @@ try {
     }
 
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath
+    if (-not $IsWindows) {
+        foreach ($PrivateFile in @($archive, $config, $manifestPath)) {
+            [IO.File]::SetUnixFileMode($PrivateFile, [IO.UnixFileMode]'UserRead, UserWrite')
+        }
+    }
     Assert-Refused 'p8-validation-source' 'distinct from the source project'
 
     [IO.File]::AppendAllText($archive, 'changed')
@@ -63,7 +68,56 @@ try {
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath
     Assert-Refused 'p8-validation-target' 'Unexpected manifest file name'
 
-    Write-Output 'Restore refused same project, corrupt archive, and traversal entry.'
+    . (Join-Path $PSScriptRoot '../backup-common.ps1')
+    $Stage = New-PrivateStage $root
+    $Target = $null
+    try {
+        $Override = Join-Path $root 'network.yaml'
+        $Subnet = '10.244.103.0/24'
+        $OtherSubnet = '10.244.104.0/24'
+        [IO.File]::WriteAllText($envFile, "API_PORT=18843`nLIFEOS_OWNER_TOKEN=synthetic-stage-only-token")
+        $OverrideText = "networks:`n  default:`n    ipam:`n      config:`n        - subnet: "
+        [IO.File]::WriteAllText($Override, $OverrideText + $Subnet)
+        $Target = Get-ComposeTarget 'p8-validation-target' $envFile $Override $Stage
+        $CopiedEnv = $Target.arguments[[array]::IndexOf($Target.arguments, '--env-file') + 1]
+        Assert-PrivateAcl (Get-SafeItem $CopiedEnv)
+        if ($IsWindows) {
+            $WriteBlocked = $false
+            try {
+                $ExtraHandle = [IO.File]::Open($CopiedEnv, 'Open', 'Write', 'None')
+                $ExtraHandle.Dispose()
+            }
+            catch [IO.IOException] {
+                $WriteBlocked = $true
+            }
+            if (-not $WriteBlocked) { throw 'Compose staged env file was writable during execution.' }
+        }
+        [IO.File]::WriteAllText($envFile, 'API_PORT=18844')
+        [IO.File]::WriteAllText($Override, $OverrideText + $OtherSubnet)
+
+        $Model = (Invoke-Docker 'Resolve frozen Compose arguments' ($Target.arguments + @('config', '--format', 'json'))) |
+            ConvertFrom-Json -AsHashtable
+        if ($Model.services.api.ports[0].published -ne '18843' -or
+            $Model.networks.default.ipam.config[0].subnet -cne $Subnet) {
+            throw 'Compose reread the mutable source input after verification.'
+        }
+    }
+    finally {
+        Close-ComposeInputs $Target
+        Clear-PrivateStage $Stage
+    }
+    if (Test-Path -LiteralPath $Stage) { throw 'Private Compose staging files were not cleaned up.' }
+
+    $manifest.files.Remove('../target.env')
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath
+    [IO.File]::WriteAllText($envFile, 'LIFEOS_OWNER_TOKEN=synthetic-stage-only-token')
+    [IO.File]::WriteAllText($Override, 'broken: [')
+    Assert-Refused 'p8-validation-target' 'Resolve Compose project failed' $Override
+    if (Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.lifeos-stage-*') {
+        throw 'Restore left staged deployment credentials after a configuration error.'
+    }
+
+    Write-Output 'Restore refused same project, corrupt archive, and traversal entry. Compose retained validated inputs after caller edits and cleaned private staging.'
 }
 finally {
     [IO.Directory]::Delete($root, $true)
