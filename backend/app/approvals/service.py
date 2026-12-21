@@ -122,6 +122,11 @@ def _proposal_view(row: Proposal, now: datetime) -> ProposalView:
     )
 
 
+def _review_tag(view: ProposalView, receipt: WorkflowReceipt) -> str:
+    # Bind the full representation and the hidden immutable dependency seal.
+    return f'"{_digest([receipt.proposal_digest, view.model_dump(mode="json")])}"'
+
+
 class ProposalService:
     def __init__(self, session: Session):
         self.session = session
@@ -347,7 +352,9 @@ class ProposalService:
     def get_for_review(self, proposal_id: UUID, *, context: ExecutionContext) -> tuple[ProposalView, str | None]:
         _require_owner(context)
         row = self._get_proposal(proposal_id)
-        return _proposal_view(row, datetime.now(timezone.utc)), self._review_tag(row)
+        view = _proposal_view(row, datetime.now(timezone.utc))
+        receipt = self._sealed_receipt(row)
+        return view, _review_tag(view, receipt) if receipt is not None else None
 
     def decide(self, proposal_id: UUID, decision: Decision, *, context: ExecutionContext,
                if_match: str | None = None) -> ProposalView:
@@ -358,14 +365,28 @@ class ProposalService:
         with self.session.begin():
             acquire_core_lock(self.session)
             row = self._get_proposal(proposal_id, lock=True)
-            if if_match is not None and if_match != self._review_tag(row):
-                raise HTTPException(412, "If-Match must be the exact strong ETag for the reviewed proposal")
+            receipt = None
+            if if_match is not None:
+                receipt = self._sealed_receipt(row)
+                if receipt is None:
+                    raise HTTPException(412, "The reviewed proposal no longer matches its saved seal")
+                view = _proposal_view(row, datetime.now(timezone.utc))
+                accepted = {_review_tag(view, receipt)}
+                if view.status != "pending":
+                    # A lost response can be replayed using the tag from the pending
+                    # view. The terminal branch below never changes any records.
+                    pending = view.model_copy(update={"status": "pending", "decided_at": None, "result": None})
+                    accepted.add(_review_tag(pending, receipt))
+                if if_match not in accepted:
+                    raise HTTPException(412, "If-Match must be the exact strong ETag for the reviewed proposal")
+                if view.status != "pending":
+                    return view
             if row.status != "pending":
                 return _proposal_view(row, datetime.now(timezone.utc))
 
             if decision is Decision.REJECT:
                 row.status = "expired" if row.expires_at <= datetime.now(timezone.utc) else "rejected"
-            elif (receipt := self._sealed_receipt(row)) is None:
+            elif (receipt := receipt or self._sealed_receipt(row)) is None:
                 row.status = "conflict"
             elif row.expires_at <= datetime.now(timezone.utc):
                 row.status = "expired"
@@ -419,12 +440,6 @@ class ProposalService:
                 or receipt.proposal_digest != _proposal_digest(row, request_digest=receipt.digest)):
             return None
         return receipt
-
-    def _review_tag(self, row: Proposal) -> str | None:
-        # The immutable seal includes the proposal identity and dependency versions.
-        # Keeping that identity through a terminal decision permits exact replay.
-        receipt = self._sealed_receipt(row)
-        return f'"{receipt.proposal_digest}"' if receipt is not None else None
 
     def _approve_task(self, row: Proposal, receipt: WorkflowReceipt, approver: ExecutionContext) -> None:
         try:

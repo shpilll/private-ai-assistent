@@ -99,10 +99,36 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(self.proposal(first.proposal_id)["status"], "pending")
         approved = self.client.post(path + "/approve", headers={"If-Match": tag})
         self.assertEqual(approved.status_code, 200, approved.text)
+        terminal = self.client.get(path)
+        self.assertNotEqual(terminal.headers["ETag"], tag)
+        self.assertEqual(terminal.headers["ETag"], self.client.get(path).headers["ETag"])
+        self.assertEqual(terminal.json(), approved.json())
         replay = self.client.post(path + "/approve", headers={"If-Match": tag})
         self.assertEqual(replay.json(), approved.json())
         self.assertEqual(self.client.post(path + "/reject", headers={"If-Match": tag}).status_code, 409)
         self.assertEqual(self.count(models.Task), 1)
+
+    def test_naturally_expired_proposal_has_its_own_tag_and_never_executes_old_intent(self):
+        area = self.create("categories", autonomy_level="L1")
+        pending = self.submit(self.scoped(area), title="Review before expiry", category_id=area)
+        path = f"/api/proposals/{pending.proposal_id}"
+        fresh = self.client.get(path)
+        after_expiry = datetime.fromisoformat(fresh.json()["expires_at"]) + timedelta(seconds=1)
+        with patch("app.approvals.service.datetime", wraps=datetime) as clock:
+            clock.now.return_value = after_expiry
+            expired = self.client.get(path)
+            self.assertEqual(expired.json()["status"], "expired")
+            self.assertNotEqual(expired.headers["ETag"], fresh.headers["ETag"])
+            for tag in (fresh.headers["ETag"], expired.headers["ETag"]):
+                result = self.client.post(path + "/approve", headers={"If-Match": tag})
+                self.assertEqual(result.status_code, 409, result.text)
+                self.assertEqual(result.json(), expired.json())
+            self.assertEqual(self.client.get(path).headers["ETag"], expired.headers["ETag"])
+        self.assertEqual(self.count(models.Task), 0)
+        with Session(self.engine) as db:
+            row = db.get(models.Proposal, pending.proposal_id)
+            self.assertEqual(row.status, "pending")
+            self.assertIsNone(row.decided_at)
 
     def test_reviewed_proposal_keeps_dependency_conflict_on_approval(self):
         area = self.create("categories", autonomy_level="L1")
