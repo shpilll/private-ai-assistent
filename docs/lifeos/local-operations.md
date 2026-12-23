@@ -5,13 +5,15 @@
 1. Start Docker Desktop in Linux container mode. Use PowerShell 7. Copy [.env.example](../../.env.example) to a private per-user folder such as `%LOCALAPPDATA%\LifeOS\deployment.env`. Restrict access to your Windows account and keep the file out of Git and shared folders. Generate separate random values for `LIFEOS_OWNER_TOKEN` and `POSTGRES_PASSWORD`. PowerShell can generate each with `[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))`.
 2. Pick a stable Compose project name. Run the `Validate`, `Start`, and `Status` commands in the [README](../../README.md#quick-start-on-windows). For an existing installation, use its project and database credentials after making a verified backup. A new project creates separate volumes.
 3. Configure the [Telegram bot, owner ID and private chat ID](phase7.md#set-up-the-bot). Add `-Telegram` when starting. Run only one poller per token.
-4. With the LLM key blank, use `/start`, `/add`, `/tasks`, `/status`, `/today`, and `/timer` in the private chat. Inspect the same records in authenticated [Swagger](http://127.0.0.1:8000/docs).
+4. With the LLM key blank, use `/start`, `/add`, `/tasks`, `/status`, and `/timer` in the private chat. Inspect the same records in authenticated [Swagger](http://127.0.0.1:8000/docs). The calendar command `/today` requires the time zone in step 8.
 5. Add an OpenRouter key when ready for model-assisted actions. Choose `openrouter/free` or an explicit chat ID ending in `:free`. Choose a `:free` embedding model that returns 1,536 dimensions and supports the configured index. Availability and rate limits vary. The launcher checks the free-model selection. [Free router](https://openrouter.ai/docs/cookbook/get-started/free-models-router-playground)
 6. To enable Russian voice input, follow the [local Whisper setup](phase7.md#optional-voice-input). Pass its Compose override to `Start` with `-OverrideFile`. CPU with int8 computation is the default for this profile.
 7. Create your areas, priorities, and links in `/api/categories`, `/api/goals`, and `/api/projects`. The [owner API](core.md) describes link and confirmation rules.
-8. Set your IANA timezone through the versioned `/api/schedule/settings` endpoint. This determines calendar days, reminders, and report boundaries. [Scheduling API](phase3.md)
+8. Set your IANA timezone through the versioned `/api/schedule/settings` endpoint, then check `/today` in Telegram. This determines calendar days, reminders, and report boundaries. [Scheduling API](phase3.md)
 9. Choose the [automation schedule](phase6.md), then start with `-Automation`. Check `/schedule` and enable automation explicitly when ready.
 10. Run `/notify on` to allow outbound Telegram delivery. `/notify off` pauses delivery. `/inbox` is available in both states.
+
+To open an exported CSV in Excel, use **Data → From Text/CSV**, then select **UTF-8** and **comma** as the delimiter.
 
 ## Lifecycle and diagnosis
 

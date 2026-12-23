@@ -2,6 +2,8 @@
 
 LifeOS is a personal planning and knowledge assistant for one owner. It combines tasks, a calendar, learning records, activity tracking, and daily planning. Telegram is the day-to-day interface. FastAPI and its authenticated Swagger reference expose the underlying workflows.
 
+The first stable release, `v1.0.0`, passed live acceptance on Windows with Docker Desktop, Telegram, free OpenRouter, and local Whisper. [Release verification](docs/lifeos/phase8-verification.md)
+
 ## What you can do
 
 - Organize tasks, areas, goals, projects, events, and availability. Generate a daily plan and approve revisions before activation.
