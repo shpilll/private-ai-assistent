@@ -41,7 +41,9 @@ class TelegramUnavailable(Exception):
 async def telegram_call(operation, *, allow_missing=False):
     try:
         return await operation()
-    except (TimeoutError, OSError):
+    except (TimeoutError, OSError) as error:
+        if isinstance(error, TimeoutError):
+            latency.mark('timeout')
         raise TelegramTransient() from None
     except Exception as error:
         from aiogram.exceptions import (
@@ -101,9 +103,11 @@ class TelegramRunner:
             elif menu:
                 markup = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=word) for word in row] for row in MENU_LABELS],
                                              resize_keyboard=True, is_persistent=True)
+            text = limit_text(text)
+            options = LinkPreviewOptions(is_disabled=True)
         with latency.span('send'):
             message = await telegram_call(lambda: self.bot.send_message(
-                chat_id=chat_id, text=limit_text(text), parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+                chat_id=chat_id, text=text, parse_mode=None, link_preview_options=options,
                 reply_markup=markup, request_timeout=12,
             ), allow_missing=True)
         if message is None:
@@ -114,9 +118,12 @@ class TelegramRunner:
         from aiogram.types import BufferedInputFile
 
         with latency.span('send'):
-            await telegram_call(lambda: self.bot.send_document(
+            delivered = await telegram_call(lambda: self.bot.send_document(
                 chat_id=chat_id, document=BufferedInputFile(content, filename=filename), request_timeout=20,
             ), allow_missing=True)
+
+        if delivered is None:
+            latency.mark('error')
 
     async def _voice(self, message, session, menu):
         voice = message.voice
@@ -159,8 +166,8 @@ class TelegramRunner:
                 latency.mark('error')
                 raise
             finally:
-                kind = 'callback' if raw.callback_query else 'voice' if raw.message.voice else (
-                    'text' if raw.message.text is not None else 'other')
+                kind = 'callback' if raw.callback_query else 'voice' if getattr(raw.message, 'voice', None) else (
+                    'text' if getattr(raw.message, 'text', None) is not None else 'other')
                 timing.emit(kind)
 
     async def _typing(self, chat_id: int) -> None:
@@ -208,6 +215,7 @@ class TelegramRunner:
             try:
                 await menu.callback(session, action)
             except MenuInputError as error:
+                latency.mark('error')
                 await send(str(error), menu=True)
 
         if event.callback_query:
@@ -233,8 +241,10 @@ class TelegramRunner:
             elif getattr(result, 'status_code', 200) >= 400:
                 reply = 'Действие устарело или недоступно. Обновите карточку и проверьте данные.'
             with latency.span('send'):
-                await telegram_call(lambda: self.bot.answer_callback_query(raw.callback_query.id, text=reply,
-                                                                            request_timeout=8), allow_missing=True)
+                delivered = await telegram_call(lambda: self.bot.answer_callback_query(
+                    raw.callback_query.id, text=reply, request_timeout=8), allow_missing=True)
+            if delivered is None:
+                latency.mark('error')
         if getattr(result, 'status_code', None) is not None:
             if not result.is_success:
                 latency.mark('error')

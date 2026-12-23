@@ -135,6 +135,7 @@ class Menu:
         try:
             await self._text(text, session)
         except MenuInputError as error:
+            latency.mark('error')
             await self.send(str(error), menu=True)
 
     async def _text(self, text, session):
@@ -166,6 +167,7 @@ class Menu:
                 return await self.reference(session, params.strip(), command)
             return await self.send('Неизвестная команда. Откройте /menu.')
         except MenuInputError as error:
+            latency.mark('error')
             return await self.send(str(error))
 
     async def help(self, session, params):
@@ -258,7 +260,8 @@ class Menu:
                 lines.append(f'Ещё задач на сегодня: {len(due) - 8}.')
             if someday:
                 lines.extend([f'Без срока: {len(someday)}', *someday[:4]])
-        await self.send(limit_text('\n'.join(lines)), menu=True)
+            reply = limit_text('\n'.join(lines))
+        await self.send(reply, menu=True)
 
     async def callback(self, session, action):
         kind, payload = action.kind, action.payload
@@ -746,15 +749,21 @@ class Menu:
             group = uuid4().hex if voice else None
             original = f"{scope['request']}\nУточнение владельца: {text}" if scope else text
             state.set('clarification', {'request': original[-2000:], 'question': question[:500]}, group)
+            with latency.span('render'):
+                reply = limit_text(prefix + question)
             if voice:
-                return await self._buttons(session, limit_text(prefix + question),
+                return await self._buttons(session, reply,
                                            [('Исправить текст', UiAction('voice_retry')),
                                             ('Отмена', UiAction('cancel'))], group=group)
-            return await self.send(limit_text(question), menu=True)
+            return await self.send(reply, menu=True)
         if data['status'] == 'answer':
             if current == 'clarification':
                 self._clear(session)
-            return await self.send(limit_text(prefix + (answer or 'Ответ не получен. Повторите запрос.')))
+            if not answer:
+                latency.mark('error')
+            with latency.span('render'):
+                reply = limit_text(prefix + (answer or 'Ответ не получен. Повторите запрос.'))
+            return await self.send(reply)
         return await self._assistant_unavailable(text, voice, (data.get('error') or {}).get('code'))
 
     async def _assistant_unavailable(self, text, voice, code=None):
@@ -783,10 +792,12 @@ class Menu:
                 _, zone = await self._local_day(session)
             for action in actions:
                 section, target_title, target_due = await self._action_lines(session, action, zone)
-                lines.append('\n'.join(section))
+                with latency.span('render'):
+                    lines.append('\n'.join(section))
         except MenuInputError:
             raise
         except (KeyError, ValueError):
+            latency.mark('error')
             return await self.send('LifeOS не смог показать все детали действия. Уточните запрос или используйте меню.',
                                    menu=True)
         self._clear(session)
@@ -885,10 +896,12 @@ class Menu:
             data['linked_document_ids'] = [names[identifier] for identifier in identifiers]
         if data.get('review_task'):
             data['review_task'] = ' · '.join(await self._display_fields(session, data['review_task'], zone))
-        return details(data, zone)
+        with latency.span('render'):
+            return details(data, zone)
 
     async def _buttons(self, session, text, actions, *, group=None):
         if length(text) > 3800:
+            latency.mark('error')
             return await self.send('Карточка получилась слишком длинной. Уточните запрос или откройте раздел в LifeOS.',
                                    menu=True)
         buttons = []

@@ -67,10 +67,9 @@ def record(stage: str, ns: int, count: int = 1) -> None:
         timing.counts[stage] = timing.counts.get(stage, 0) + count
 
 
-def admit() -> None:
+def admit(end: int) -> None:
     timing = _current.get()
     if timing:
-        end = monotonic_ns()
         timing.intervals.append((timing.start, end))
         record('queue', end - timing.start)
 

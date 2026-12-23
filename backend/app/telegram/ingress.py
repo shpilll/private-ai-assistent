@@ -263,10 +263,11 @@ class Ingress:
             return Outcome("stale")
         key = (self._identity.user_id, self._identity.chat_id, update.update_id)
         async with self._lock:
+            acquired = latency.monotonic_ns()
             status, intent, last_attempt = self._store.begin(key, message_id=update.message_id, callback=callback)
             if status != "pending":
                 return Outcome(status)
-            latency.admit()
+            latency.admit(acquired)
             try:
                 outcome = await self._dispatch(key, intent, handler, ui_handler)
             except BackendUnavailable:
