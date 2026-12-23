@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import ValidationError
 
+from app import latency
 from app.automation.schemas import AutomationConfig, SettingsView
 
 
@@ -83,13 +84,16 @@ class BackendClient:
             if len(request.content) > _MAX_REQUEST_BYTES or len(str(request.url)) > 4096:
                 raise ValueError("LifeOS request exceeds size limit")
             # Bound the total transfer independently of each socket operation.
-            async with asyncio.timeout(deadline):
-                response = await self._client.send(request, stream=True)
-                try:
-                    return await self._read_response(response)
-                finally:
-                    await response.aclose()
-        except (httpx.HTTPError, TimeoutError):
+            with latency.span('api'):
+                async with asyncio.timeout(deadline):
+                    response = await self._client.send(request, stream=True)
+                    try:
+                        return await self._read_response(response)
+                    finally:
+                        await response.aclose()
+        except (httpx.HTTPError, TimeoutError) as error:
+            if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+                latency.mark("timeout")
             raise BackendUnavailable() from None
 
     @staticmethod

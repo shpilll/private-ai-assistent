@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
+from app import latency
 from app.agent.commands import CommandRequest
 from app.automation.schemas import AutomationConfig
 from app.telegram.client import BackendClient, BackendUnavailable
@@ -265,6 +266,7 @@ class Ingress:
             status, intent, last_attempt = self._store.begin(key, message_id=update.message_id, callback=callback)
             if status != "pending":
                 return Outcome(status)
+            latency.admit()
             try:
                 outcome = await self._dispatch(key, intent, handler, ui_handler)
             except BackendUnavailable:

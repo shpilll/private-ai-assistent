@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 
+from app import latency
 from app.telegram.client import BackendClient, BackendUnavailable
 from app.telegram.conversation import Interaction
 from app.telegram.ingress import Ingress, OwnerIdentity, Update
@@ -90,27 +91,32 @@ class TelegramRunner:
             InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, LinkPreviewOptions, ReplyKeyboardMarkup,
         )
 
-        markup = None
-        if buttons:
-            markup = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=label, callback_data=token) for label, token in buttons[index:index + 2]]
-                for index in range(0, len(buttons), 2)
-            ])
-        elif menu:
-            markup = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=word) for word in row] for row in MENU_LABELS],
-                                         resize_keyboard=True, is_persistent=True)
-        message = await telegram_call(lambda: self.bot.send_message(
-            chat_id=chat_id, text=limit_text(text), parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
-            reply_markup=markup, request_timeout=12,
-        ), allow_missing=True)
+        with latency.span('render'):
+            markup = None
+            if buttons:
+                markup = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text=label, callback_data=token) for label, token in buttons[index:index + 2]]
+                    for index in range(0, len(buttons), 2)
+                ])
+            elif menu:
+                markup = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=word) for word in row] for row in MENU_LABELS],
+                                             resize_keyboard=True, is_persistent=True)
+        with latency.span('send'):
+            message = await telegram_call(lambda: self.bot.send_message(
+                chat_id=chat_id, text=limit_text(text), parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_markup=markup, request_timeout=12,
+            ), allow_missing=True)
+        if message is None:
+            latency.mark('error')
         return message.message_id if message is not None else None
 
     async def send_file(self, chat_id, filename, content):
         from aiogram.types import BufferedInputFile
 
-        await telegram_call(lambda: self.bot.send_document(
-            chat_id=chat_id, document=BufferedInputFile(content, filename=filename), request_timeout=20,
-        ), allow_missing=True)
+        with latency.span('send'):
+            await telegram_call(lambda: self.bot.send_document(
+                chat_id=chat_id, document=BufferedInputFile(content, filename=filename), request_timeout=20,
+            ), allow_missing=True)
 
     async def _voice(self, message, session, menu):
         voice = message.voice
@@ -139,9 +145,25 @@ class TelegramRunner:
                 return await menu.text(raw.message.text, session)
             return await menu.send('Отправьте текст или голосовое сообщение либо выберите раздел в меню.', menu=True)
         except MenuInputError as error:
+            latency.mark('error')
             return await menu.send(str(error))
 
-    async def handle(self, raw):
+    async def handle(self, raw, *, received_ns=None):
+        with latency.capture(received_ns if received_ns is not None else latency.monotonic_ns()) as timing:
+            try:
+                await self._process(raw)
+            except asyncio.CancelledError:
+                latency.mark('cancelled')
+                raise
+            except Exception:
+                latency.mark('error')
+                raise
+            finally:
+                kind = 'callback' if raw.callback_query else 'voice' if raw.message.voice else (
+                    'text' if raw.message.text is not None else 'other')
+                timing.emit(kind)
+
+    async def _process(self, raw):
         event = update_envelope(raw, bot_id=self.bot.id)
 
         async def send(text, **options):
@@ -165,6 +187,8 @@ class TelegramRunner:
             outcome = await self.ingress.handle(event, ui_handler=handle_button)
         else:
             outcome = await self.ingress.handle(event, handle_message)
+        if outcome.status == 'uncertain':
+            latency.mark('uncertain')
         if outcome.status == 'unauthorized':
             return
         if outcome.status == 'uncertain' and not event.callback_query:
@@ -181,9 +205,12 @@ class TelegramRunner:
                 reply = _UNCERTAIN
             elif getattr(result, 'status_code', 200) >= 400:
                 reply = 'Действие устарело или недоступно. Обновите карточку и проверьте данные.'
-            await telegram_call(lambda: self.bot.answer_callback_query(raw.callback_query.id, text=reply,
-                                                                        request_timeout=8), allow_missing=True)
+            with latency.span('send'):
+                await telegram_call(lambda: self.bot.answer_callback_query(raw.callback_query.id, text=reply,
+                                                                            request_timeout=8), allow_missing=True)
         if getattr(result, 'status_code', None) is not None:
+            if not result.is_success:
+                latency.mark('error')
             if result.is_success:
                 body = result.json()
                 if 'results' in body:
@@ -208,13 +235,14 @@ class TelegramRunner:
                     offset=offset, timeout=25, limit=20, allowed_updates=['message', 'callback_query'],
                     request_timeout=35,
                 ))
+                received_ns = latency.monotonic_ns()
                 self._poll_ready.set()
                 if not updates:
                     # The successful request has already acknowledged the previous batch.
                     offset = None
                 for update in updates:
                     try:
-                        await self.handle(update)
+                        await self.handle(update, received_ns=received_ns)
                     except (TelegramTransient, StoreFull):
                         if failed_update != update.update_id:
                             failed_update, failures = update.update_id, 0

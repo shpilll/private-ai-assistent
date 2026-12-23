@@ -7,6 +7,7 @@ from unicodedata import category
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from app import latency
 from app.telegram.client import BackendUnavailable
 from app.telegram.conversation import Interaction, MOVE, TASK_DATE, TASK_TEXT, TODAY_TASKS, deadline, local_date
 from app.telegram.ingress import Intent, UiAction
@@ -242,18 +243,21 @@ class Menu:
             for row in rows:
                 stamp = row.get('due_at') or row.get('due_date')
                 if stamp and local_date(stamp, zone) == day:
-                    due.append(task_text(row, zone))
+                    with latency.span('render'):
+                        due.append(task_text(row, zone))
                 elif not stamp and row.get('status') not in {'done', 'cancelled'}:
-                    someday.append(task_text(row, zone))
+                    with latency.span('render'):
+                        someday.append(task_text(row, zone))
             if len(rows) < 200:
                 break
             offset += 200
-        lines = [f'Задачи на {show_date(day.isoformat())}']
-        lines.extend(due[:8] or ['Задач со сроком на сегодня нет.'])
-        if len(due) > 8:
-            lines.append(f'Ещё задач на сегодня: {len(due) - 8}.')
-        if someday:
-            lines.extend([f'Без срока: {len(someday)}', *someday[:4]])
+        with latency.span('render'):
+            lines = [f'Задачи на {show_date(day.isoformat())}']
+            lines.extend(due[:8] or ['Задач со сроком на сегодня нет.'])
+            if len(due) > 8:
+                lines.append(f'Ещё задач на сегодня: {len(due) - 8}.')
+            if someday:
+                lines.extend([f'Без срока: {len(someday)}', *someday[:4]])
         await self.send(limit_text('\n'.join(lines)), menu=True)
 
     async def callback(self, session, action):
@@ -724,16 +728,19 @@ class Menu:
             data = self._checked(await session.backend.assistant(text, **options)).json()
         except (BackendUnavailable, MenuInputError):
             return await self._assistant_unavailable(text, voice)
-        prefix = f'Распознано: «{safe(text)}»\n\n' if voice else ''
+        with latency.span('render'):
+            prefix = f'Распознано: «{safe(text)}»\n\n' if voice else ''
         if data['status'] == 'preview':
             return await self._preview(session, data['preview']['actions'], transcript=text if voice else None)
-        answer = data.get('answer') or ''
-        question = (data.get('clarification') or {}).get('message') or data.get('question')
-        # Some providers ask the single question as a plain answer instead of calling the tool.
-        if (data['status'] == 'answer' and len(answer) <= 180 and answer.endswith('?')
-                and re.fullmatch(r'[^.!\n?]+\?', answer)):
-            question = answer
+        with latency.span('render'):
+            answer = data.get('answer') or ''
+            question = (data.get('clarification') or {}).get('message') or data.get('question')
+            # Some providers ask the single question as a plain answer instead of calling the tool.
+            if (data['status'] == 'answer' and len(answer) <= 180 and answer.endswith('?')
+                    and re.fullmatch(r'[^.!\n?]+\?', answer)):
+                question = answer
         if data['status'] == 'clarification' or question:
+            latency.mark('clarification')
             question = question or 'Какую задачу, дату или действие вы имели в виду?'
             self._clear(session)
             group = uuid4().hex if voice else None
@@ -751,6 +758,7 @@ class Menu:
         return await self._assistant_unavailable(text, voice, (data.get('error') or {}).get('code'))
 
     async def _assistant_unavailable(self, text, voice, code=None):
+        latency.mark('timeout' if code == 'timeout' else 'error')
         explanations = {'no_key': 'Языковая модель пока не подключена.',
                         'model_unavailable': 'Выбранная языковая модель сейчас недоступна.',
                         'rate_limit': 'Языковая модель временно ограничила число запросов.',
@@ -785,9 +793,12 @@ class Menu:
         group = uuid4().hex
         self.interaction.set('preview', {'actions': actions, 'target_due': target_due, 'request_id': intent.request_id,
                                          'target_title': target_title, 'zone': zone}, group)
-        label = ACTIONS[operations[0]][1] if len(operations) == 1 else 'Подтвердить действия'
-        prefix = f'Распознано: «{safe(transcript)}»\n\n' if transcript else ''
-        await self._buttons(session, prefix + '\n\n'.join(lines), [
+        with latency.span('render'):
+            label = ACTIONS[operations[0]][1] if len(operations) == 1 else 'Подтвердить действия'
+            prefix = f'Распознано: «{safe(transcript)}»\n\n' if transcript else ''
+            card = prefix + '\n\n'.join(lines)
+        latency.mark('preview')
+        await self._buttons(session, card, [
             (label, intent), ('Изменить', UiAction('edit_confirmation', group)), ('Отменить', UiAction('cancel')),
         ], group=group)
 
