@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
@@ -11,7 +11,7 @@ from app.telegram.client import BackendUnavailable
 from app.telegram.ingress import Ingress, OwnerIdentity
 from app.telegram.runner import TelegramRunner, TelegramTransient, update_envelope
 from app.telegram.state import Store
-from app.telegram.voice import VoiceProcessor
+from app.telegram.voice import VoiceError, VoiceProcessor
 
 
 def message(*, sender=7, chat=7, kind='private', message_id=3):
@@ -20,6 +20,139 @@ def message(*, sender=7, chat=7, kind='private', message_id=3):
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
+    def make_runner(self, backend, *, voice=None):
+        work = self.enterContext(TemporaryDirectory())
+        state = Store(Path(work) / 'adapter.sqlite3')
+        bot = SimpleNamespace(id=33, send_chat_action=AsyncMock(), answer_callback_query=AsyncMock())
+        runner = TelegramRunner(bot, Ingress(OwnerIdentity(7, 7), state, backend), voice=voice)
+        runner.send = AsyncMock(return_value=3)
+        return runner, state
+
+    async def test_fast_unauthorized_duplicate_and_callback_skip_typing(self):
+        backend = SimpleNamespace(assistant=AsyncMock(return_value=httpx.Response(200, json={'status': 'answer'})))
+        runner, _ = self.make_runner(backend)
+        raw = SimpleNamespace(update_id=1, message=message(), callback_query=None)
+        await runner.handle(raw)
+        with patch.object(runner, '_typing') as typing:
+            await runner.handle(raw)
+            await runner.handle(SimpleNamespace(update_id=2, message=message(chat=8), callback_query=None))
+            await runner.handle(SimpleNamespace(update_id=3, message=None, callback_query=SimpleNamespace(
+                data='expired', from_user=SimpleNamespace(id=7), message=message(sender=33), id='cb')))
+            typing.assert_not_called()
+        runner.bot.send_chat_action.assert_not_awaited()
+        runner.send.assert_awaited_once()
+        backend.assistant.assert_awaited_once()
+
+    async def test_slow_voice_stops_before_reply(self):
+        for scenario in ('success', 'timeout', 'status_error'):
+            with self.subTest(scenario=scenario):
+                started = asyncio.Event()
+                order = []
+
+                async def action(**kwargs):
+                    order.append('typing')
+                    started.set()
+                    try:
+                        if scenario == 'status_error':
+                            raise OSError()
+                        await asyncio.Event().wait()
+                    finally:
+                        order.append('stopped')
+
+                async def recognize(meta, download):
+                    await asyncio.wait_for(started.wait(), 1)
+                    if scenario == 'timeout':
+                        raise VoiceError('timeout')
+                    return 'Привет'
+
+                backend = SimpleNamespace(assistant=AsyncMock(return_value=httpx.Response(
+                    200, json={'status': 'answer', 'answer': 'Ответ'})))
+                runner, _ = self.make_runner(backend, voice=SimpleNamespace(process=recognize))
+                bot = runner.bot
+                bot.send_chat_action.side_effect = action
+                runner.send.side_effect = lambda *args, **kwargs: order.append('send')
+                incoming = message()
+                incoming.text = None
+                incoming.voice = SimpleNamespace(duration=1, file_size=8)
+                with patch('app.telegram.runner.asyncio.sleep', side_effect=[None]) as sleep:
+                    await runner.handle(SimpleNamespace(update_id=1, message=incoming, callback_query=None))
+                sleep.assert_awaited_once_with(0.7)
+                bot.send_chat_action.assert_awaited_once_with(chat_id=7, action='typing', request_timeout=2)
+                self.assertEqual(order, ['typing', 'stopped', 'send'])
+                runner.send.assert_awaited_once()
+                self.assertIn('истекло' if scenario == 'timeout' else 'Ответ', runner.send.await_args.args[1])
+
+    async def test_slow_export_renews_until_first_file(self):
+        renewed = asyncio.Event()
+        order = []
+
+        async def action(**kwargs):
+            order.append('typing')
+            if len(order) == 2:
+                renewed.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    order.append('stopped')
+
+        async def read(path, *, params):
+            await asyncio.wait_for(renewed.wait(), 1)
+            return httpx.Response(200, content=b'[]', headers={'x-next-offset': '10'})
+
+        runner, _ = self.make_runner(SimpleNamespace(read=read))
+        runner.bot.send_chat_action.side_effect = action
+        runner.send_file = AsyncMock(side_effect=lambda *args: order.append('file'))
+        raw = SimpleNamespace(update_id=1, message=message(), callback_query=None)
+        raw.message.text = '/export tasks'
+        with patch('app.telegram.runner.asyncio.sleep', side_effect=[None, None]) as sleep:
+            await runner.handle(raw)
+        self.assertEqual(sleep.await_args_list, [call(0.7), call(4)])
+        self.assertEqual(order, ['typing', 'typing', 'stopped', 'file'])
+        runner.send.assert_awaited_once()
+
+    async def test_cancel_then_replay_after_restart(self):
+        started = asyncio.Event()
+        typing_task = None
+
+        async def action(**kwargs):
+            nonlocal typing_task
+            typing_task = asyncio.current_task()
+            started.set()
+            await asyncio.Event().wait()
+
+        async def pending(text, *, mode):
+            await asyncio.Event().wait()
+
+        backend = SimpleNamespace(assistant=pending, apply=AsyncMock(return_value=httpx.Response(200, json={})))
+        runner, state = self.make_runner(backend)
+        bot = runner.bot
+        bot.send_chat_action.side_effect = action
+        raw = SimpleNamespace(update_id=1, message=message(), callback_query=None)
+        with patch('app.telegram.runner.asyncio.sleep', new_callable=AsyncMock):
+            task = asyncio.create_task(runner.handle(raw))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertTrue(typing_task.done())
+        runner.send.assert_not_awaited()
+        backend.apply.assert_not_awaited()
+
+        backend.assistant = AsyncMock(return_value=httpx.Response(200, json={'status': 'preview', 'preview': {
+            'actions': [{'operation': 'create_task', 'data': {'title': 'SQL'}}]}}))
+        restarted = TelegramRunner(bot, Ingress(OwnerIdentity(7, 7), state, backend), voice=None)
+        restarted.send = runner.send
+        await restarted.handle(raw)
+        token = restarted.send.await_args.kwargs['buttons'][0][1]
+        callback = SimpleNamespace(update_id=2, message=None, callback_query=SimpleNamespace(
+            data=token, from_user=SimpleNamespace(id=7), message=message(sender=33), id='cb'))
+        await restarted.handle(callback)
+        await TelegramRunner(bot, Ingress(OwnerIdentity(7, 7), state, backend), voice=None).handle(callback)
+        backend.apply.assert_awaited_once()
+        bot.send_chat_action.assert_awaited_once()
+
     def test_callback_identity_uses_callback_actor_and_accessible_bot_message(self):
         raw = SimpleNamespace(update_id=22, message=None, callback_query=SimpleNamespace(
             data='opaque', from_user=SimpleNamespace(id=7), message=message(sender=33), id='cb',

@@ -163,19 +163,46 @@ class TelegramRunner:
                     'text' if raw.message.text is not None else 'other')
                 timing.emit(kind)
 
+    async def _typing(self, chat_id: int) -> None:
+        await asyncio.sleep(0.7)
+        while True:
+            try:
+                await self.bot.send_chat_action(chat_id=chat_id, action='typing', request_timeout=2)
+            except Exception:
+                # Feedback is optional and must never trigger an update retry.
+                return
+            await asyncio.sleep(4)
+
     async def _process(self, raw):
         event = update_envelope(raw, bot_id=self.bot.id)
+        typing_task = None
+
+        async def stop_typing() -> None:
+            nonlocal typing_task
+            if typing_task is not None:
+                typing_task.cancel()
+                # Collect child cancellation while allowing cancellation of handle to propagate.
+                await asyncio.gather(typing_task, return_exceptions=True)
+                typing_task = None
 
         async def send(text, **options):
+            await stop_typing()
             return await self.send(event.chat_id, text, **options)
 
         async def send_file(filename, content):
+            await stop_typing()
             await self.send_file(event.chat_id, filename, content)
 
         menu = Menu(send, send_file, delivery=self.delivery, interaction=self.interaction)
 
         async def handle_message(session):
-            return await self._handler(raw, session, menu)
+            nonlocal typing_task
+            if raw.message.text is not None or raw.message.voice is not None:
+                typing_task = asyncio.create_task(self._typing(event.chat_id))
+            try:
+                return await self._handler(raw, session, menu)
+            finally:
+                await stop_typing()
 
         async def handle_button(session, action):
             try:
