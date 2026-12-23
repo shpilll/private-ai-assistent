@@ -33,7 +33,8 @@ class Timing:
         total = end_ns - self.start
         row = dict(schema=1, outcome=self.outcome, total_ms=total / 1e6, other_ms=(total - covered) / 1e6)
         for stage in _LOCAL + _NESTED:
-            known = stage not in self.missing
+            unavailable = stage in ('decode', 'load', 'infer') and 'stt' in self.counts and stage not in self.counts
+            known = stage not in self.missing and not unavailable
             row[stage + '_count'] = self.counts.get(stage, 0) if known else None
             row[stage + '_ms'] = self.totals[stage] / 1e6 if known and stage in self.totals else None
         return row

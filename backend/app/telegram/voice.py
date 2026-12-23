@@ -7,6 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO, Protocol
 
+from app import latency
+
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_SECONDS = 90
@@ -51,6 +53,13 @@ class VoiceProcessor:
         self._active = False
 
     async def process(self, voice: VoiceInput, download: Callable[[_BoundedDownload], Awaitable[None]]) -> str:
+        try:
+            return await self._process(voice, download)
+        except VoiceError as error:
+            latency.mark('timeout' if str(error) == 'timeout' else 'error')
+            raise
+
+    async def _process(self, voice: VoiceInput, download: Callable[[_BoundedDownload], Awaitable[None]]) -> str:
         if self.transcribe is None:
             raise VoiceError('disabled')
         if not 1 <= voice.duration <= MAX_SECONDS or (voice.size is not None and not 1 <= voice.size <= MAX_BYTES):
@@ -64,11 +73,13 @@ class VoiceProcessor:
                 with path.open('wb') as file:
                     sink = _BoundedDownload(file)
                     async with asyncio.timeout(self.download_timeout):
-                        await download(sink)
+                        with latency.span('download'):
+                            await download(sink)
                 if sink.received == 0:
                     raise VoiceError('empty')
                 async with asyncio.timeout(self.transcribe_timeout):
-                    text = (await self.transcribe(path, max_seconds=MAX_SECONDS)).strip()
+                    with latency.span('stt'):
+                        text = (await self.transcribe(path, max_seconds=MAX_SECONDS)).strip()
                 if not text:
                     raise VoiceError('empty')
                 if len(text) > MAX_TRANSCRIPT:

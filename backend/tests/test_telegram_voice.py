@@ -1,12 +1,52 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from app import latency
+from app.telegram import whisper
 from app.telegram.voice import VoiceError, VoiceInput, VoiceProcessor
 
 
 class VoiceTests(unittest.IsolatedAsyncioTestCase):
+    def test_lazy_inference_includes_iteration(self):
+        now = 0
+
+        def decode(*args):
+            nonlocal now
+            now += 2
+            return []
+
+        def segments():
+            nonlocal now
+            now += 13
+            yield SimpleNamespace(text='проверка')
+
+        def model(*args, **kwargs):
+            nonlocal now
+            now += 5
+            return SimpleNamespace(transcribe=lambda *args, **kw: (segments(), None))
+
+        with patch.dict('sys.modules', faster_whisper=SimpleNamespace(WhisperModel=model)), \
+                patch.object(whisper, '_decode', side_effect=decode), \
+                patch.object(latency, 'monotonic_ns', side_effect=lambda: now * 1_000_000), \
+                latency.capture(0) as timing:
+            text = whisper._transcribe(Path('.'), Path('test'), 90)
+        row = timing.summary(20_000_000)
+        self.assertEqual((row['decode_ms'], row['load_ms'], row['infer_ms']), (2, 5, 13))
+        self.assertEqual(text, 'проверка')
+
+    def test_corrupt_worker_output_is_private(self):
+        with latency.capture(0) as timing:
+            for bad in (b'SECRET_CANARY', b'1,1,1,-1\ntext', b'1,1,2,3\n\xff', b'1,1,2,3\n' + b'x'*4001):
+                with self.assertRaisesRegex(VoiceError, '^unavailable$'):
+                    whisper._read_result(bad)
+            self.assertEqual(whisper._read_result(b'1,1000000,2,3\nok'), 'ok')
+        row = timing.summary(1)
+        self.assertEqual(row['decode_ms'], 1)
+        self.assertNotIn('SECRET_CANARY', str(row))
+
     async def test_transcribes_russian_and_removes_temporary_file(self):
         paths = []
 
@@ -57,8 +97,15 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
 
         processor = VoiceProcessor(transcribe, transcribe_timeout=0.01)
         for _ in range(2):
-            with self.assertRaisesRegex(VoiceError, 'timeout'):
+            with latency.capture(0) as timing, self.assertRaisesRegex(VoiceError, 'timeout'):
                 await processor.process(VoiceInput(2, 7), download)
+            row = timing.summary(latency.monotonic_ns())
+            self.assertEqual((row['outcome'], row['download_count'], row['stt_count']), ('timeout', 1, 1))
+            self.assertIsNone(row['infer_count'])
+        with latency.capture(0) as following:
+            self.assertEqual(following.summary(1)['stt_count'], 0)
+        processor.transcribe = AsyncMock(return_value='готово')
+        self.assertEqual(await processor.process(VoiceInput(2, 7), download), 'готово')
         self.assertEqual(len(paths), 2)
         self.assertTrue(all(not path.exists() for path in paths))
 

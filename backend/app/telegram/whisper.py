@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 
+from app import latency
 from app.telegram.voice import MAX_SECONDS, MAX_TRANSCRIPT, VoiceError
 
 
@@ -35,7 +36,23 @@ class WhisperProvider:
             raise VoiceError('limit')
         if process.returncode != 0:
             raise VoiceError('unavailable')
-        return stdout.decode('utf-8')
+        return _read_result(stdout)
+
+
+def _read_result(stdout: bytes) -> str:
+    header, separator, body = stdout.partition(b'\n')
+    parts = header.split(b',') if separator and len(header) <= 64 else []
+    if len(parts) != 4 or parts[0] != b'1' or any(not p.isdigit() or len(p) > 18 for p in parts):
+        raise VoiceError('unavailable')
+    try:
+        text = body.decode('utf-8')
+    except UnicodeDecodeError:
+        raise VoiceError('unavailable') from None
+    if len(text) > MAX_TRANSCRIPT:
+        raise VoiceError('unavailable')
+    for stage, ns in zip(('decode', 'load', 'infer'), parts[1:], strict=True):
+        latency.record(stage, int(ns))
+    return text
 
 
 def _decode(path: Path, max_seconds: int):
@@ -70,14 +87,17 @@ def _transcribe(model_path: Path, audio_path: Path, max_seconds: int) -> str:
 
     if not model_path.is_dir():
         raise VoiceError('unavailable')
-    samples = _decode(audio_path, max_seconds)
-    model = WhisperModel(str(model_path), device='cpu', compute_type='int8', cpu_threads=2, local_files_only=True)
-    segments, _ = model.transcribe(samples, language='ru', beam_size=1, without_timestamps=True, vad_filter=True)
-    text = ''
-    for segment in segments:
-        text += segment.text
-        if len(text) > MAX_TRANSCRIPT:
-            raise VoiceError('limit')
+    with latency.span('decode'):
+        samples = _decode(audio_path, max_seconds)
+    with latency.span('load'):
+        model = WhisperModel(str(model_path), device='cpu', compute_type='int8', cpu_threads=2, local_files_only=True)
+    with latency.span('infer'):
+        segments, _ = model.transcribe(samples, language='ru', beam_size=1, without_timestamps=True, vad_filter=True)
+        text = ''
+        for segment in segments:
+            text += segment.text
+            if len(text) > MAX_TRANSCRIPT:
+                raise VoiceError('limit')
     return text
 
 
@@ -87,7 +107,10 @@ def main() -> int:
         seconds = int(limit)
         if not 1 <= seconds <= MAX_SECONDS:
             return 2
-        result = _transcribe(Path(model), Path(audio), seconds)
+        with latency.capture(latency.monotonic_ns()) as timing:
+            result = _transcribe(Path(model), Path(audio), seconds)
+        fields = ','.join(str(timing.totals[key]) for key in ('decode', 'load', 'infer'))
+        sys.stdout.buffer.write(f'1,{fields}\n'.encode('ascii'))
         sys.stdout.buffer.write(result.encode('utf-8'))
     except VoiceError as error:
         return 2 if str(error) == 'limit' else 1
