@@ -44,11 +44,14 @@ class BackendClient:
     async def read(self, path: str, *, params=None) -> httpx.Response:
         return await self._request("GET", path, params=params)
 
-    async def assistant(self, message: str, *, mode: str) -> httpx.Response:
+    async def assistant(self, message: str, *, mode: str, continuation: dict[str, str] | None = None) -> httpx.Response:
         if type(message) is not str or len(message) > 8000 or mode not in {"auto", "conversation", "query", "command"}:
             raise ValueError("Invalid assistant request")
+        body = {"mode": mode, "message": message}
+        if continuation is not None:
+            body["continuation"] = continuation
         return await self._request(
-            "POST", "/api/agent/run", json={"mode": mode, "message": message},
+            "POST", "/api/agent/run", json=body,
             deadline=55, timeout=httpx.Timeout(50, connect=3),
         )
 

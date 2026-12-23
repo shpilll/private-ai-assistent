@@ -20,6 +20,14 @@ _MAX_ID = (1 << 52) - 1
 _MAX_INTENT_BYTES = 32 * 1024
 _STRONG_TAG = re.compile(r'"[0-9a-f]{64}"')
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32}")
+_UI_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_UI_PREFIX = "ui:"
+_UI_KINDS = frozenset({
+    "back", "calendar", "cancel", "edit_confirmation", "inbox", "learning", "menu", "more",
+    "pending", "reports", "stats", "task_add", "task_complete", "task_due_skip", "task_edit",
+    "task_edit_due", "task_edit_title", "task_no_due", "task_open", "tasks", "timer", "timer_start",
+    "timer_stop", "today", "voice_retry", "voice_use",
+})
 
 
 def _integer_id(value, *, minimum: int = 1) -> bool:
@@ -88,6 +96,10 @@ class Intent:
 
     _encoded: str
 
+    @property
+    def request_id(self) -> str | None:
+        return json.loads(self._encoded)["body"].get("request_id")
+
     @classmethod
     def command(cls, actions: Sequence[dict]) -> "Intent":
         body = {"request_id": str(uuid4()), "actions": list(actions)}
@@ -132,19 +144,48 @@ def _require_tag(tag: str) -> str:
     return tag
 
 
+def _ui_identifier(value: str) -> str:
+    if type(value) is not str or not _UI_IDENTIFIER.fullmatch(value):
+        raise ValueError("Invalid Telegram action identifier")
+    return value
+
+
+@dataclass(frozen=True)
+class UiAction:
+    """A local navigation or wizard action, with no executable API request."""
+
+    kind: str
+    payload: str | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if type(self.kind) is not str or self.kind not in _UI_KINDS:
+            raise ValueError("Invalid Telegram UI action")
+        if self.payload is not None:
+            _ui_identifier(self.payload)
+
+    def _encode(self) -> str:
+        # A prefix outside JSON keeps existing serialized write receipts readable.
+        return _UI_PREFIX + _encode({"kind": self.kind, "payload": self.payload})
+
+
 @dataclass(frozen=True)
 class Outcome:
     status: Literal["unauthorized", "stale", "duplicate", "handled", "uncertain"]
     value: object = field(default=None, repr=False)
+    command_actions: tuple[dict, ...] = field(default=(), repr=False)
 
 
 class Session:
     """Expose the owner API during one authorized, serialized handler invocation."""
 
-    def __init__(self, store: Store, backend: BackendClient, key: tuple[int, int, int]):
+    def __init__(
+        self, store: Store, backend: BackendClient, key: tuple[int, int, int], *, ui_receipt: str | None = None,
+    ):
         self._store = store
         self._backend = backend
         self._key = key
+        self._ui_receipt = ui_receipt
+        self._command_actions: tuple[dict, ...] = ()
         self._active = True
 
     def _require_active(self):
@@ -160,18 +201,32 @@ class Session:
         self._require_active()
         return await self._backend.read(path, params=params)
 
-    async def assistant(self, message: str, *, mode: str):
+    async def assistant(self, message: str, *, mode: str, continuation: dict[str, str] | None = None):
         self._require_active()
+        if continuation is not None:
+            return await self._backend.assistant(message, mode=mode, continuation=continuation)
         return await self._backend.assistant(message, mode=mode)
 
     async def execute(self, intent: Intent):
         self._require_active()
-        self._store.record_intent(self._key, intent._encoded)
-        return await self._backend.apply(**json.loads(intent._encoded))
+        self._store.record_intent(self._key, intent._encoded, replaces=self._ui_receipt)
+        request = json.loads(intent._encoded)
+        self._command_actions = _command_actions(request)
+        return await self._backend.apply(**request)
 
-    def issue(self, intent: Intent) -> str:
+    def issue(self, intent: Intent, *, group: str | None = None) -> str:
         self._require_active()
-        return self._store.issue(self._key, intent._encoded)
+        return self._store.issue(self._key, intent._encoded,
+                                 group=_ui_identifier(group) if group is not None else None)
+
+    def issue_ui(self, action: UiAction, *, group: str | None = None) -> str:
+        self._require_active()
+        return self._store.issue(self._key, action._encode(),
+                                 group=_ui_identifier(group) if group is not None else None)
+
+    def invalidate(self, group: str) -> None:
+        self._require_active()
+        self._store.invalidate(self._key, _ui_identifier(group))
 
     def bind(self, token: str, message_id: int) -> None:
         self._require_active()
@@ -181,6 +236,13 @@ class Session:
 
 
 Handler = Callable[[Session], Awaitable[object]]
+UiHandler = Callable[[Session, UiAction], Awaitable[object]]
+
+
+def _command_actions(request: dict) -> tuple[dict, ...]:
+    if request["path"] == "/api/agent/commands":
+        return tuple(request["body"]["actions"])
+    return ()
 
 
 class Ingress:
@@ -190,7 +252,9 @@ class Ingress:
         self._backend = backend
         self._lock = asyncio.Lock()
 
-    async def handle(self, update: Update, handler: Handler | None = None) -> Outcome:
+    async def handle(
+        self, update: Update, handler: Handler | None = None, *, ui_handler: UiHandler | None = None,
+    ) -> Outcome:
         if not self._identity.accepts(update):
             return Outcome("unauthorized")
         callback = update.callback_data
@@ -202,22 +266,34 @@ class Ingress:
             if status != "pending":
                 return Outcome(status)
             try:
-                value = await self._dispatch(key, intent, handler)
+                outcome = await self._dispatch(key, intent, handler, ui_handler)
             except BackendUnavailable:
                 if not last_attempt:
                     raise
                 self._store.finish(key)
                 return Outcome("uncertain")
             self._store.finish(key)
-            return Outcome("handled", value)
+            return outcome
 
-    async def _dispatch(self, key, intent: str | None, handler: Handler | None):
+    async def _dispatch(
+        self, key, intent: str | None, handler: Handler | None, ui_handler: UiHandler | None,
+    ) -> Outcome:
+        action = None
         if intent is not None:
-            return await self._backend.apply(**json.loads(intent))
-        if handler is not None:
-            session = Session(self._store, self._backend, key)
-            try:
-                return await handler(session)
-            finally:
-                session._active = False
-        return None
+            if not intent.startswith(_UI_PREFIX):
+                request = json.loads(intent)
+                value = await self._backend.apply(**request)
+                return Outcome("handled", value, _command_actions(request))
+            if ui_handler is None:
+                return Outcome("stale")
+            action = UiAction(**json.loads(intent.removeprefix(_UI_PREFIX)))
+
+        session = Session(self._store, self._backend, key, ui_receipt=intent)
+        try:
+            if action is not None:
+                value = await ui_handler(session, action)
+            else:
+                value = await handler(session) if handler is not None else None
+            return Outcome("handled", value, session._command_actions)
+        finally:
+            session._active = False

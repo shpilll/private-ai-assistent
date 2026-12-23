@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -28,6 +29,7 @@ from app.rag.chunks import index_profile
 from app.rag.providers import ProviderError
 from app.rag.service import index_source
 from app.rag.wiring import open_providers
+from app.telegram.client import BackendClient
 from http_helpers import owner_headers
 from test_assistant_read_tools import READS, ScriptedProvider, calls, prepare
 
@@ -148,6 +150,64 @@ class Phase4OrchestratorTests(unittest.TestCase):
         self.assertEqual((task["title"], task["category_id"], task["due_date"], task["due_at"]),
                          ("Сдать лабораторную", area["id"], TOMORROW, None))
         self.assertEqual(self.count(Proposal), 0)
+
+    def test_owner_task_clarification_uses_redacted_transient_context(self):
+        self.zone()
+        credential = "synthetic-p81-continuation-secret"
+        request = "Добавь задачу подготовить резюме на вторник. " + credential
+        question = "К какому времени во вторник подготовить резюме?"
+        deadline = "2099-01-06T08:00:00+07:00"
+        provider = self.provider(calls(prepare({"operation": "create_task", "data": {
+            "title": "Подготовить резюме", "due_at": deadline,
+        }})))
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": credential}):
+            response = self.call("POST", "/api/agent/run", json={
+                "mode": "auto", "message": "К восьми утра",
+                "continuation": {"request": request, "question": question},
+            })
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        result = response.json()
+        self.assertEqual(result["status"], "preview")
+        messages = provider.requests[0][0]
+        self.assertEqual(messages[1:], [
+            {"role": "user", "content": "Добавь задачу подготовить резюме на вторник. [redacted]"},
+            {"role": "assistant", "content": question},
+            {"role": "user", "content": "К восьми утра"},
+        ])
+        self.assertIn("2099-01-02T05:00:00+07:00", messages[0]["content"])
+        self.assertEqual([self.count(model) for model in (Task, ChatTurn, Note, AgentCommandReceipt)], [0] * 4)
+        provider = self.provider({"content": "Ответ"})
+        self.ask("Новый вопрос", "auto")
+        self.assertEqual(provider.requests[0][0][1:], [{"role": "user", "content": "Новый вопрос"}])
+
+    def test_continuation_rejects_legacy_mode_arbitrary_roles_and_invalid_lengths(self):
+        valid = {"request": "Добавь задачу", "question": "Какую?"}
+        for mode, continuation in (
+            (None, valid),
+            ("auto", {**valid, "role": "system"}),
+            ("auto", {**valid, "request": "synthetic-private-input" * 100}),
+            ("auto", {**valid, "question": "x" * 501}),
+            ("auto", {**valid, "question": "  "}),
+        ):
+            with self.subTest(mode=mode, keys=tuple(continuation)):
+                response = self.call("POST", "/api/agent/run", 422, json={
+                    "mode": mode, "message": "Важную", "continuation": continuation,
+                })
+                self.assertNotIn("synthetic-private-input", response.text)
+
+    def test_auto_run_returns_a_typed_question_without_a_preview(self):
+        self.zone()
+        question = "Как называется задача?"
+        action = {"operation": "create_task", "data": {"title": "Угаданное название"}}
+        provider = self.provider(calls(prepare(action), ("ask_clarification", {"question": question})))
+        result = self.ask("Добавь задачу", "auto")
+        self.assertIn("ask_clarification", provider.names())
+        self.assertEqual(result, {
+            "status": "clarification",
+            "clarification": {"code": "owner_clarification_required", "message": question},
+            "tools": [],
+        })
+        self.assertEqual([self.count(model) for model in (Task, AgentCommandReceipt)], [0, 0])
 
     def test_conversation_context_is_chat_scoped_expiring_and_clearable(self):
         self.set_context(AgentLimits(context_ttl_seconds=2))
@@ -478,3 +538,24 @@ finally:
                              ("POST", chat + "/messages"), ("DELETE", chat + "/context")):
             with self.subTest(method=method, path=path):
                 self.assertEqual(anonymous.request(method, path, json={"mode": "auto"}).status_code, 401)
+
+
+class TelegramAssistantContinuationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_a_provided_continuation_is_sent_to_the_owner_route(self):
+        seen = []
+
+        def backend(request):
+            seen.append((request.method, request.url.path, json.loads(request.content)))
+            return httpx.Response(200, json={"status": "answer", "answer": "Принято", "tools": []})
+
+        client = BackendClient("http://api:8000", "synthetic-owner", transport=httpx.MockTransport(backend))
+        self.addAsyncCleanup(client.close)
+        await client.assistant("Добавь задачу", mode="auto")
+        continuation = {"request": "Добавь задачу", "question": "Какую?"}
+        await client.assistant("Подготовить резюме", mode="auto", continuation=continuation)
+        self.assertEqual(seen, [
+            ("POST", "/api/agent/run", {"mode": "auto", "message": "Добавь задачу"}),
+            ("POST", "/api/agent/run", {
+                "mode": "auto", "message": "Подготовить резюме", "continuation": continuation,
+            }),
+        ])

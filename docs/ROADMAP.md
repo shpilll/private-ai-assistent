@@ -13,6 +13,7 @@ LifeOS is a single-owner, backend-first assistant. Each phase has its own accept
 | 6 · Scheduler and reports | Durable jobs and delivery retries, reminders, daily and weekly reports, adaptation proposals and exports. See the [Phase 6 contract](lifeos/phase6.md) and [upgrade and recovery runbook](lifeos/migration-phase6.md). |
 | 7 · Telegram adapter | Owner-only private chat, manual commands, exact confirmations, optional local voice input, and outbox delivery. See the [Telegram setup guide](lifeos/phase7.md). |
 | 8 · Local operations and pilot | Windows Docker Desktop, loopback API and Telegram, checked backups and recovery, and bounded logs. Live acceptance passed for `v1.0.0`. The seven-day owner pilot remains pending and VPS deployment is deferred. See the [local operations guide](lifeos/local-operations.md) and [live acceptance record](lifeos/phase8-verification.md#live-acceptance). |
+| 8.1 · Conversational Telegram | Natural text and voice, temporary clarification, editable confirmation cards, and manual task flows with buttons. The owner voice check precedes the seven-day pilot. See [Phase 8.1 verification](lifeos/phase8-1-verification.md). |
 | 9 · Controlled research | On-demand or scheduled search with provider budgets, deduplication and explicit memory saves. |
 | 10 · Telegram Mini App | Calendar, tasks and analytics on the authenticated API with Telegram `initData` verification. |
 

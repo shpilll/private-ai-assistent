@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import UUID, uuid4
@@ -100,6 +101,172 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
             2, callback_data=token, message_id=7, callback_bot_message=True,
         ))).status, "stale")
         self.assertEqual(self.calls, [])
+
+    async def test_edit_button_redeems_group_only_from_bound_owner_message(self):
+        from app.telegram.ingress import Intent, UiAction
+
+        async def issue(session):
+            confirm = session.issue(Intent.command([
+                {"operation": "create_task", "data": {"title": "Original wording"}},
+            ]), group="card")
+            edit = session.issue_ui(UiAction("edit_confirmation"), group="card")
+            other = session.issue_ui(UiAction("menu"), group="other")
+            for token in (confirm, edit, other):
+                session.bind(token, 7)
+            return confirm, edit, other
+
+        confirm, edit, other = (await self.ingress.handle(self.update(1), issue)).value
+        restarted = self.open_ingress()
+
+        async def edit_preview(session, action):
+            return (action.kind, action.payload)
+
+        for update_id, fields, status in (
+            (2, {"user_id": 14, "message_id": 7}, "unauthorized"),
+            (3, {"message_id": 8}, "stale"),
+        ):
+            event = self.update(update_id, callback_data=edit, callback_bot_message=True, **fields)
+            self.assertEqual((await restarted.handle(event, ui_handler=edit_preview)).status, status)
+        event = self.update(4, callback_data=edit, callback_bot_message=True, message_id=7)
+        outcome = await restarted.handle(event, ui_handler=edit_preview)
+        self.assertEqual((outcome.status, outcome.value), ("handled", ("edit_confirmation", None)))
+        self.assertEqual((await restarted.handle(event, ui_handler=edit_preview)).status, "duplicate")
+        for update_id, token, status in ((5, confirm, "stale"), (6, other, "handled")):
+            event = self.update(update_id, callback_data=token, callback_bot_message=True, message_id=7)
+            self.assertEqual((await restarted.handle(event, ui_handler=edit_preview)).status, status)
+        self.assertEqual(self.calls, [])
+
+    async def test_explicit_invalidation_rejects_all_group_siblings(self):
+        from app.telegram.ingress import Intent, UiAction
+
+        async def issue(session):
+            confirm = session.issue(Intent.command([
+                {"operation": "create_task", "data": {"title": "Original wording"}},
+            ]), group="card")
+            cancel = session.issue_ui(UiAction("cancel"), group="card")
+            for token in (confirm, cancel):
+                session.bind(token, 7)
+            return confirm, cancel
+
+        tokens = (await self.ingress.handle(self.update(1), issue)).value
+
+        async def edit_by_message(session):
+            session.invalidate("card")
+
+        await self.open_ingress().handle(self.update(2), edit_by_message)
+        for update_id, token in enumerate(tokens, 3):
+            event = self.update(update_id, callback_data=token, callback_bot_message=True, message_id=7)
+            self.assertEqual((await self.ingress.handle(event)).status, "stale")
+        self.assertEqual(self.calls, [])
+
+    async def test_ui_callback_can_record_a_command_for_exact_retry(self):
+        from app.telegram.client import BackendUnavailable
+        from app.telegram.ingress import Intent, UiAction
+
+        actions = [{"operation": "complete_task", "target_id": 5, "if_match": '"' + "a" * 64 + '"'}]
+
+        async def issue(session):
+            token = session.issue_ui(UiAction("task_complete", "5"))
+            session.bind(token, 7)
+            return token
+
+        async def apply(session, action):
+            self.assertEqual((action.kind, action.payload), ("task_complete", "5"))
+            return await session.execute(Intent.command(actions))
+
+        token = (await self.ingress.handle(self.update(1), issue)).value
+        event = self.update(2, callback_data=token, callback_bot_message=True, message_id=7)
+        self.drop_response = True
+        with self.assertRaises(BackendUnavailable):
+            await self.ingress.handle(event, ui_handler=apply)
+        result = await self.open_ingress().handle(event)
+        self.assertEqual(result.status, "handled")
+        self.assertEqual(result.command_actions, tuple(actions))
+        self.assertEqual(self.calls, [self.calls[0]] * 2)
+
+    async def test_confirm_retires_group_before_waiting_for_backend_response(self):
+        from app.telegram.ingress import Intent, UiAction
+
+        async def issue(session):
+            confirm = session.issue(Intent.command([
+                {"operation": "create_task", "data": {"title": "Original wording"}},
+            ]), group="card")
+            cancel = session.issue_ui(UiAction("cancel"), group="card")
+            for token in (confirm, cancel):
+                session.bind(token, 7)
+            return confirm, cancel
+
+        entered = asyncio.Event()
+        respond = asyncio.Event()
+        original_apply = self.client.apply
+
+        async def slow_apply(**request):
+            entered.set()
+            await respond.wait()
+            return await original_apply(**request)
+
+        async def cancelled(session, action):
+            self.fail("competing cancellation was dispatched")
+
+        confirm, cancel = (await self.ingress.handle(self.update(1), issue)).value
+        self.client.apply = slow_apply
+        saving = asyncio.create_task(self.ingress.handle(self.update(
+            2, callback_data=confirm, callback_bot_message=True, message_id=7,
+        )))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            competing = await self.open_ingress().handle(self.update(
+                3, callback_data=cancel, callback_bot_message=True, message_id=7,
+            ), ui_handler=cancelled)
+            self.assertEqual(competing.status, "stale")
+        finally:
+            respond.set()
+            result = await saving
+        self.assertEqual(result.status, "handled")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_ui_button_expires_without_dispatching_handler(self):
+        from app.telegram.ingress import UiAction
+
+        async def issue(session):
+            token = session.issue_ui(UiAction("task_add"), group="wizard")
+            session.bind(token, 7)
+            return token
+
+        async def expired(session, action):
+            self.fail("expired action was dispatched")
+
+        token = (await self.ingress.handle(self.update(1), issue)).value
+        self.clock += 601
+        event = self.update(2, callback_data=token, callback_bot_message=True, message_id=7)
+        self.assertEqual((await self.open_ingress().handle(event, ui_handler=expired)).status, "stale")
+
+    async def test_existing_sqlite_button_survives_group_schema_upgrade(self):
+        with sqlite3.connect(self.path) as db:
+            db.execute("""
+                CREATE TABLE buttons (token TEXT PRIMARY KEY, owner INTEGER NOT NULL, chat INTEGER NOT NULL,
+                    issued_by INTEGER NOT NULL, message_id INTEGER, expires REAL NOT NULL, intent TEXT NOT NULL)
+            """)
+            token = "a" * 32
+            db.execute("INSERT INTO buttons VALUES (?, 13, 19, 1, 7, 700.0, ?)", (token, json.dumps({
+                "method": "POST", "path": "/api/agent/commands", "if_match": None,
+                "body": {"request_id": str(uuid4()), "actions": [
+                    {"operation": "create_task", "data": {"title": "Legacy"}},
+                ]},
+            })))
+        event = self.update(2, callback_data=token, callback_bot_message=True, message_id=7)
+        result = await self.open_ingress().handle(event)
+        self.assertEqual(result.status, "handled")
+        self.assertEqual(result.command_actions, ({"operation": "create_task", "data": {"title": "Legacy"}},))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_ui_actions_accept_only_supported_kinds_and_ascii_identifiers(self):
+        from app.telegram.ingress import UiAction
+
+        for kind, payload in (("execute", None), ("task_add", "free text"), ("tasks", "1" * 65),
+                              ("tasks", "٢"), ("task_open", 4)):
+            with self.subTest(kind=kind, payload=payload), self.assertRaises(ValueError):
+                UiAction(kind, payload)
 
     async def test_restart_reuses_exact_command_after_a_lost_response(self):
         from app.telegram.client import BackendUnavailable
@@ -269,6 +436,22 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "handled")
         self.assertEqual(self.calls, [{"message": "Transient private message", "mode": "conversation"}])
         self.assertNotIn(b"Transient private message", self.path.read_bytes())
+
+    async def test_assistant_continuation_is_forwarded_without_persisting_conversation(self):
+        async def continue_request(session):
+            return await session.assistant("At eight", mode="auto", continuation={
+                "request": "Transient private request",
+                "question": "At what time?",
+            })
+
+        result = await self.ingress.handle(self.update(1), continue_request)
+        self.assertEqual(result.status, "handled")
+        self.assertEqual(self.calls, [{"message": "At eight", "mode": "auto", "continuation": {
+            "request": "Transient private request", "question": "At what time?",
+        }}])
+        content = self.path.read_bytes()
+        for text in (b"At eight", b"Transient private request", b"At what time?"):
+            self.assertNotIn(text, content)
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):

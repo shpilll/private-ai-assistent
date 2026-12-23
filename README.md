@@ -56,6 +56,7 @@ Open [Swagger](http://127.0.0.1:8000/docs) with username `owner` and the owner t
 ### Telegram, models, and voice
 
 - Create a bot with BotFather. Enter `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID`, and `TELEGRAM_CHAT_ID`, then add `-Telegram` to the launch command. Send `/start` in the allowed private chat. [Telegram setup](docs/lifeos/phase7.md#set-up-the-bot)
+- Use the persistent menu for today, tasks, task creation and the calendar. You can also type or speak a request in Russian and review the proposed action before applying it. [Telegram workflows](docs/lifeos/phase7.md#use-lifeos-from-telegram)
 - Add `OPENROUTER_API_KEY` for inference. Use `openrouter/free` or a named `:free` chat model and a compatible `:free` embedding model. The local launcher validates this selection. [Free model router](https://openrouter.ai/docs/cookbook/get-started/free-models-router-playground)
 - Enable local Whisper by building the optional dependencies and mounting a multilingual model folder. [Voice setup](docs/lifeos/phase7.md#optional-voice-input)
 - Set the owner timezone and choose a schedule before starting the `-Automation` profile. Enable Telegram delivery separately with `/notify on`. [Automation setup](docs/lifeos/phase6.md#run-the-worker)
@@ -77,7 +78,7 @@ Use `ops/backup.ps1` to snapshot PostgreSQL, Telegram state when present, and po
 
 - [Local operations, first run, and seven-day pilot](docs/lifeos/local-operations.md)
 - [Owner API](docs/lifeos/core.md), [assistant and memory](docs/lifeos/phase4.md), [automation and analytics](docs/lifeos/phase6.md), and [Telegram](docs/lifeos/phase7.md)
-- [API workflows outside the Telegram menu](docs/lifeos/local-operations.md#api-workflows) and [Phase 8 verification](docs/lifeos/phase8-verification.md)
+- [API workflows outside the Telegram menu](docs/lifeos/local-operations.md#api-workflows), [Phase 8 verification](docs/lifeos/phase8-verification.md), and [Phase 8.1 Telegram verification](docs/lifeos/phase8-1-verification.md)
 - [Roadmap](docs/ROADMAP.md). Phase 8 covers local operations. Phase 9 covers controlled research. The Telegram Mini App is Phase 10.
 
 Development and release gates are in [AGENTS.md](AGENTS.md) and [PROJECT_STATE.md](PROJECT_STATE.md).

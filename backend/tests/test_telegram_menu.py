@@ -13,7 +13,8 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.api = SimpleNamespace(read=AsyncMock(), assistant=AsyncMock())
         self.session = SimpleNamespace(backend=self.api, execute=AsyncMock(return_value=httpx.Response(200, json={})),
-                                       issue=Mock(return_value='token'), bind=Mock())
+                                       issue=Mock(return_value='token'), issue_ui=Mock(return_value='ui'),
+                                       bind=Mock(), invalidate=Mock())
         self.send = AsyncMock(return_value=123)
         self.send_file = AsyncMock()
         self.menu = Menu(self.send, self.send_file, clock=lambda: datetime(2026, 12, 21, 21, tzinfo=UTC))
@@ -43,16 +44,17 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
         self.session.execute.assert_not_awaited()
         shown = self.send.await_args.args[0]
         self.assertIn('SQL', shown)
-        self.assertIn('2026-12-22', shown)
+        self.assertIn('22 декабря 2026', shown)
         self.assertEqual(json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'], [action])
-        self.session.bind.assert_called_once_with('token', 123)
+        self.session.bind.assert_any_call('token', 123)
+        self.assertEqual(self.session.bind.call_count, 3)
 
     async def test_voice_transcript_is_text_assistant_input_even_when_it_starts_with_slash(self):
         self.api.assistant.return_value = httpx.Response(200, json={'status': 'error', 'error': {'code': 'no_key'}})
         await self.menu.assistant('/add SQL', self.session)
         self.api.assistant.assert_awaited_once_with('/add SQL', mode='auto')
         self.session.execute.assert_not_awaited()
-        self.assertIn('/menu', self.send.await_args.args[0])
+        self.assertIn('«Задачи»', self.send.await_args.args[0])
 
     async def test_export_uses_exact_offset_and_exposes_next_page(self):
         self.api.read.return_value = httpx.Response(200, content=b'synthetic,csv\n', headers={'X-Next-Offset': '100'})

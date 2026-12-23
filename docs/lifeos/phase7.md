@@ -12,7 +12,11 @@ The bot verifies the numeric sender and private chat on messages and button pres
 
 ## Use LifeOS from Telegram
 
-The Russian menu opens tasks, the day's plan and calendar, pending approvals, analytics, learning progress, and saved reports. Commands accept exact task or report IDs from the corresponding list.
+The persistent Russian menu opens **Сегодня**, **Задачи**, **Добавить задачу**, and **Календарь**. **Разделы** contains approvals, timers, analytics, learning, reports and notifications. Use the task list to open, edit or complete a task. The task wizard accepts a title followed by a date and optional time, or **Без срока**. These paths work without a model key.
+
+Speak or type a request naturally. For example, say «Добавь задачу подготовить резюме на вторник к 8 утра» and check the title and exact local deadline on the card. Before approving, «Перенеси её на 10» replaces the deadline and retires the earlier card. Use **Изменить** to correct a task preview or **Отменить** to close it. Model-assisted event requests and other actions remain subject to the existing typed command and approval policy. A clarification is temporary.
+
+Slash commands remain available as shortcuts. Commands accept exact task or report IDs from the corresponding list.
 
 | Action | Command |
 | --- | --- |
@@ -29,7 +33,7 @@ For proactive delivery, set the timezone in `/api/schedule/settings` and run the
 
 ## Optional voice input
 
-The text image works with `TELEGRAM_STT_PROVIDER=off`. For local Russian recognition, prepare a multilingual faster-whisper model folder and set `LIFEOS_TELEGRAM_WITH_WHISPER=1` and `TELEGRAM_STT_PROVIDER=whisper`. For example, use the converted [multilingual base model](https://huggingface.co/Systran/faster-whisper-base). Mount that folder at `/models/whisper` in an optional Compose override. The container runs as UID `10001`, which needs read access.
+The text image works with `TELEGRAM_STT_PROVIDER=off`. For local Russian recognition, prepare a multilingual faster-whisper model folder and set `LIFEOS_TELEGRAM_WITH_WHISPER=1` and `TELEGRAM_STT_PROVIDER=whisper`. The [multilingual small model](https://huggingface.co/Systran/faster-whisper-small) preserved more task names, dates and times in the synthetic comparison. The [multilingual base model](https://huggingface.co/Systran/faster-whisper-base) answered faster. Mount the selected folder at `/models/whisper` in an optional Compose override. The container runs as UID `10001`, which needs read access. [Model comparison](phase8-1-verification.md#local-speech-benchmark)
 
 ```yaml
 services:

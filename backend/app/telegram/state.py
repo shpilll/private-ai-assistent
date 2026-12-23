@@ -58,6 +58,18 @@ class Store:
                 ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled
             """, (int(enabled),))
 
+    @staticmethod
+    def _ensure_buttons(db):
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS buttons (
+                token TEXT PRIMARY KEY, owner INTEGER NOT NULL, chat INTEGER NOT NULL,
+                issued_by INTEGER NOT NULL, message_id INTEGER, expires REAL NOT NULL, intent TEXT NOT NULL,
+                button_group TEXT
+            )
+        """)
+        if not any(column[1] == "button_group" for column in db.execute("PRAGMA table_info(buttons)")):
+            db.execute("ALTER TABLE buttons ADD COLUMN button_group TEXT")
+
     def begin(self, key, *, message_id, callback):
         owner, chat, _ = key
         now = self._clock()
@@ -71,12 +83,7 @@ class Store:
             """)
             if not any(column[1] == "attempts" for column in db.execute("PRAGMA table_info(update_receipts)")):
                 db.execute("ALTER TABLE update_receipts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS buttons (
-                    token TEXT PRIMARY KEY, owner INTEGER NOT NULL, chat INTEGER NOT NULL,
-                    issued_by INTEGER NOT NULL, message_id INTEGER, expires REAL NOT NULL, intent TEXT NOT NULL
-                )
-            """)
+            self._ensure_buttons(db)
             db.execute("DELETE FROM buttons WHERE expires <= ?", (now,))
             db.execute("DELETE FROM update_receipts WHERE expires <= ?", (now,))
             previous = db.execute("""
@@ -104,24 +111,28 @@ class Store:
             intent = None
             if callback is not None:
                 button = db.execute("""
-                    SELECT intent FROM buttons WHERE token = ? AND owner = ? AND chat = ? AND message_id = ?
+                    SELECT intent, button_group FROM buttons
+                    WHERE token = ? AND owner = ? AND chat = ? AND message_id = ?
                 """, (callback, owner, chat, message_id)).fetchone()
                 if button is None:
                     return "stale", None, False
-                intent = button[0]
-                db.execute("DELETE FROM buttons WHERE token = ?", (callback,))
+                intent, group = button
+                if group is None:
+                    db.execute("DELETE FROM buttons WHERE token = ?", (callback,))
+                else:
+                    self._invalidate(db, owner, chat, group)
             db.execute("""
                 INSERT INTO update_receipts (owner, chat, update_id, message_id, callback, expires, intent, attempts)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 1)
             """, (*key, message_id, callback, now + _RECEIPT_SECONDS, intent))
             return "pending", intent, False
 
-    def record_intent(self, key, intent: str) -> None:
+    def record_intent(self, key, intent: str, *, replaces: str | None = None) -> None:
         with self._transaction() as db:
             changed = db.execute("""
                 UPDATE update_receipts SET intent = ? WHERE owner = ? AND chat = ? AND update_id = ?
-                AND done = 0 AND intent IS NULL
-            """, (intent, *key)).rowcount
+                AND done = 0 AND intent IS ?
+            """, (intent, *key, replaces)).rowcount
             if changed != 1:
                 raise ValueError("An intent already exists for this update")
 
@@ -135,7 +146,7 @@ class Store:
             UPDATE update_receipts SET done = 1, intent = NULL WHERE owner = ? AND chat = ? AND update_id = ?
         """, key)
 
-    def issue(self, key, intent: str) -> str:
+    def issue(self, key, intent: str, *, group: str | None = None) -> str:
         token = token_urlsafe(24)
         now = self._clock()
         with self._transaction() as db:
@@ -143,9 +154,19 @@ class Store:
             if db.execute("SELECT COUNT(*) FROM buttons").fetchone()[0] >= _BUTTON_LIMIT:
                 raise StoreFull("Telegram confirmation state is full")
             db.execute("""
-                INSERT INTO buttons (token, owner, chat, issued_by, expires, intent) VALUES (?, ?, ?, ?, ?, ?)
-            """, (token, *key, now + _BUTTON_SECONDS, intent))
+                INSERT INTO buttons (token, owner, chat, issued_by, expires, intent, button_group)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (token, *key, now + _BUTTON_SECONDS, intent, group))
         return token
+
+    def invalidate(self, key, group: str) -> None:
+        owner, chat, _ = key
+        with self._transaction() as db:
+            self._invalidate(db, owner, chat, group)
+
+    @staticmethod
+    def _invalidate(db, owner: int, chat: int, group: str) -> None:
+        db.execute("DELETE FROM buttons WHERE owner = ? AND chat = ? AND button_group = ?", (owner, chat, group))
 
     def bind(self, key, token: str, message_id: int) -> None:
         with self._transaction() as db:

@@ -1,0 +1,119 @@
+"""Short-lived Telegram interaction state and unambiguous owner-local dates."""
+
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+import re
+from time import monotonic
+
+
+_WEEKDAYS = ('понедельник', 'вторник', 'среду', 'четверг', 'пятницу', 'субботу', 'воскресенье')
+_MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
+           'сентября', 'октября', 'ноября', 'декабря')
+_NAMED_DATE = rf'\d{{1,2}}\s+(?:{"|".join(_MONTHS)})(?:\s+\d{{4}})?'
+_DAY = (r'сегодня|завтра|послезавтра|' + '|'.join(_WEEKDAYS) +
+        rf'|\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}\.\d{{1,2}}(?:\.\d{{4}})?|{_NAMED_DATE}')
+_HOURS = {word: number for number, forms in enumerate(
+    ('ноль нулю', 'один часу', 'два двум', 'три трём трем', 'четыре четырём четырем',
+     'пять пяти', 'шесть шести', 'семь семи', 'восемь восьми', 'девять девяти', 'десять десяти',
+     'одиннадцать одиннадцати', 'двенадцать двенадцати')) for word in forms.split()}
+_HOUR = rf'(?P<hour>\d{{1,2}}|{"|".join(_HOURS)})(?::(?P<minute>\d{{2}}))?(?:\s+(?P<period>утра|дня|вечера|ночи))?'
+DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
+TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
+TASK_DATE = re.compile(rf'(?<!\S)(?:(?:в|на)\s+)?(?:{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?$', re.IGNORECASE)
+MOVE = re.compile(r'^(?:перенеси\s+(?:(?:е[её]|задачу|срок)\s+)?(?:на\s+)?|на\s+)(.+)$', re.IGNORECASE)
+TODAY_TASKS = re.compile(
+    r'(?:(?:какие|покажи|покажите|назови|выведи)\s+(?:у меня\s+|мои\s+)?'
+    r'(?:задачи\s+(?:на\s+)?сегодня|(?:на\s+)?сегодня\s+задачи)|задачи на сегодня)',
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class Interaction:
+    """One conversation for the configured private owner, with no disk storage."""
+
+    kind: str = ''
+    data: dict = field(default_factory=dict)
+    group: str | None = None
+    expires: float = 0.0
+
+    def set(self, kind, data=None, group=None):
+        self.kind, self.data, self.group = kind, data or {}, group
+        self.expires = monotonic() + 600
+
+    def clear(self):
+        self.kind, self.data, self.group, self.expires = '', {}, None, 0.0
+
+    def active(self):
+        if self.expires <= monotonic():
+            self.clear()
+        return self.kind
+
+
+def _day_value(value, today):
+    value = value.lower()
+    if value in ('сегодня', 'завтра', 'послезавтра'):
+        return today + timedelta(days=('сегодня', 'завтра', 'послезавтра').index(value))
+    if value in _WEEKDAYS:
+        return today + timedelta(days=(_WEEKDAYS.index(value) - today.weekday()) % 7)
+    if '.' in value:
+        parts = [int(part) for part in value.split('.')]
+        return _calendar_date(today, parts[0], parts[1], parts[2:])
+    if ' ' in value:
+        day, month, *year = value.split()
+        return _calendar_date(today, int(day), _MONTHS.index(month) + 1, [int(y) for y in year])
+    return date.fromisoformat(value)
+
+
+def _calendar_date(today, day, month, year):
+    proposed = date(year[0] if year else today.year, month, day)
+    if not year and proposed < today:
+        proposed = proposed.replace(year=today.year + 1)
+    return proposed
+
+
+def _local_time(match, day, zone):
+    raw_hour = match['hour'].lower()
+    hour = int(raw_hour) if raw_hour.isdecimal() else _HOURS[raw_hour]
+    period = match['period'].lower() if match['period'] else None
+    if period and not 1 <= hour <= 12:
+        raise ValueError('Укажите время в 24-часовом формате, например 18:30.')
+    if period in ('дня', 'вечера'):
+        hour = hour % 12 + 12
+    elif period == 'ночи' and hour not in {1, 2, 3, 4, 5, 12}:
+        raise ValueError('Уточните ночное время в 24-часовом формате, например 23:00.')
+    elif period in ('утра', 'ночи'):
+        hour %= 12
+    try:
+        naive = datetime.combine(day, time(hour, int(match['minute'] or 0)))
+    except ValueError:
+        raise ValueError('Укажите существующее время от 00:00 до 23:59.') from None
+    alternatives = [naive.replace(tzinfo=zone, fold=fold) for fold in (0, 1)]
+    if alternatives[0].utcoffset() != alternatives[1].utcoffset():
+        raise ValueError('Это местное время неоднозначно или отсутствует из-за перевода часов. Укажите другое время.')
+    return alternatives[0].isoformat()
+
+
+def deadline(text, today, zone, *, existing_day=None):
+    """Resolve an exact supported date or a time on the reviewed draft's date."""
+    candidate = text.strip().rstrip('?!.,')
+    if match := DATE_TEXT.fullmatch(candidate):
+        try:
+            day = _day_value(match['day'], today)
+        except ValueError:
+            raise ValueError('Укажите существующую дату с годом, например 2027-01-05.') from None
+        if match['hour'] is None:
+            return {'due_date': day.isoformat()}
+    elif existing_day is not None and (match := re.fullmatch(_HOUR, candidate, re.IGNORECASE)):
+        day = existing_day
+    else:
+        raise ValueError('Укажите дату и, при необходимости, время. Например, «завтра в 08:00».')
+    if zone is None:
+        raise ValueError('Для срока со временем задайте часовой пояс в настройках календаря.')
+    return {'due_at': _local_time(match, day, zone)}
+
+
+def local_date(value, zone):
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    return datetime.fromisoformat(value).astimezone(zone or UTC).date()

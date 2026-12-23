@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 
 from app.telegram.client import BackendClient, BackendUnavailable
+from app.telegram.conversation import Interaction
 from app.telegram.ingress import Ingress, OwnerIdentity, Update
 from app.telegram.menu import MENU_LABELS, Menu, MenuInputError, limit_text
 from app.telegram.state import Store, StoreFull
@@ -16,13 +17,13 @@ from app.telegram.whisper import WhisperProvider
 
 
 _LOG = logging.getLogger(__name__)
-_UNCERTAIN = 'Не удалось подтвердить результат. Проверьте текущие данные в /menu перед повтором.'
+_UNCERTAIN = 'Не удалось подтвердить результат. Проверьте текущие данные в меню перед повтором.'
 _VOICE_ERRORS = {
     'disabled': 'Голосовой ввод выключен. Напишите сообщение текстом.',
     'limit': 'Аудио превышает лимит 90 секунд или 2 МиБ.',
     'busy': 'Предыдущее аудио ещё обрабатывается.',
     'timeout': 'Время распознавания истекло. Попробуйте короткое сообщение или текст.',
-    'empty': 'В аудио не удалось распознать речь.',
+    'empty': 'В аудио не удалось распознать речь. Повторите запись чуть медленнее или напишите запрос.',
     'unavailable': 'Распознавание сейчас недоступно. Напишите сообщение текстом.',
 }
 
@@ -81,6 +82,7 @@ class TelegramRunner:
         self.ingress = ingress
         self.voice = voice
         self.delivery = delivery
+        self.interaction = Interaction()
         self._poll_ready = asyncio.Event()
 
     async def send(self, chat_id, text, *, buttons=(), menu=False):
@@ -91,11 +93,12 @@ class TelegramRunner:
         markup = None
         if buttons:
             markup = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=label, callback_data=token) for label, token in buttons],
+                [InlineKeyboardButton(text=label, callback_data=token) for label, token in buttons[index:index + 2]]
+                for index in range(0, len(buttons), 2)
             ])
         elif menu:
             markup = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=word) for word in row] for row in MENU_LABELS],
-                                         resize_keyboard=True)
+                                         resize_keyboard=True, is_persistent=True)
         message = await telegram_call(lambda: self.bot.send_message(
             chat_id=chat_id, text=limit_text(text), parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
             reply_markup=markup, request_timeout=12,
@@ -123,8 +126,8 @@ class TelegramRunner:
         try:
             text = await self.voice.process(meta, download)
         except VoiceError as error:
-            return await menu.send(_VOICE_ERRORS.get(str(error), _VOICE_ERRORS['unavailable']))
-        await menu.assistant(text, session)
+            return await menu.send(_VOICE_ERRORS.get(str(error), _VOICE_ERRORS['unavailable']), menu=True)
+        await menu.converse(text, session, voice=True)
 
     async def _handler(self, raw, session, menu):
         try:
@@ -134,7 +137,7 @@ class TelegramRunner:
                 if getattr(raw.message, 'forward_origin', None) is not None:
                     return await menu.assistant(raw.message.text[:4000], session)
                 return await menu.text(raw.message.text, session)
-            return await menu.send('Отправьте текст или голосовое сообщение. Меню открывается командой /menu.')
+            return await menu.send('Отправьте текст или голосовое сообщение либо выберите раздел в меню.', menu=True)
         except MenuInputError as error:
             return await menu.send(str(error))
 
@@ -147,12 +150,21 @@ class TelegramRunner:
         async def send_file(filename, content):
             await self.send_file(event.chat_id, filename, content)
 
-        menu = Menu(send, send_file, delivery=self.delivery)
+        menu = Menu(send, send_file, delivery=self.delivery, interaction=self.interaction)
 
         async def handle_message(session):
             return await self._handler(raw, session, menu)
 
-        outcome = await self.ingress.handle(event, None if event.callback_query else handle_message)
+        async def handle_button(session, action):
+            try:
+                await menu.callback(session, action)
+            except MenuInputError as error:
+                await send(str(error), menu=True)
+
+        if event.callback_query:
+            outcome = await self.ingress.handle(event, ui_handler=handle_button)
+        else:
+            outcome = await self.ingress.handle(event, handle_message)
         if outcome.status == 'unauthorized':
             return
         if outcome.status == 'uncertain' and not event.callback_query:
@@ -160,23 +172,26 @@ class TelegramRunner:
             return
         result = outcome.value if outcome.status == 'handled' else None
         if event.callback_query:
-            reply = 'Готово.'
+            reply = None
             if outcome.status == 'stale':
-                reply = 'Кнопка устарела. Откройте /pending или повторите запрос.'
+                reply = 'Кнопка устарела. Откройте нужный раздел или повторите запрос.'
             elif outcome.status == 'duplicate':
                 reply = 'Уже обработано.'
             elif outcome.status == 'uncertain':
                 reply = _UNCERTAIN
             elif getattr(result, 'status_code', 200) >= 400:
-                reply = 'Действие устарело или недоступно. Откройте /pending или повторите запрос.'
+                reply = 'Действие устарело или недоступно. Обновите карточку и проверьте данные.'
             await telegram_call(lambda: self.bot.answer_callback_query(raw.callback_query.id, text=reply,
                                                                         request_timeout=8), allow_missing=True)
         if getattr(result, 'status_code', None) is not None:
             if result.is_success:
                 body = result.json()
                 if 'results' in body:
-                    needs_review = any(row.get('proposal_id') for row in body['results'])
-                    await send('Действия сохранены. Для согласования откройте /pending.' if needs_review else 'Готово.')
+                    review = None
+                    if body.get('request_id') and body['request_id'] == self.interaction.data.get('request_id'):
+                        review = self.interaction.data
+                        self.interaction.clear()
+                    await menu.receipt(None, result, actions=outcome.command_actions, review=review)
                 elif body.get('status') in {'approved', 'rejected'}:
                     await send('Предложение подтверждено.' if body['status'] == 'approved' else 'Предложение отклонено.')
                 elif not event.callback_query:

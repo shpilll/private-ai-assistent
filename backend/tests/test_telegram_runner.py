@@ -150,5 +150,5 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         await runner.handle(SimpleNamespace(update_id=44, message=incoming, callback_query=None))
         model.assert_awaited_once_with('Запиши, что я учил SQL', mode='auto')
         session.execute.assert_not_awaited()
-        runner.send.assert_awaited_once_with(7, 'Ответ')
+        runner.send.assert_awaited_once_with(7, 'Распознано: «Запиши, что я учил SQL»\n\nОтвет')
         self.assertFalse(mock_voice.await_args.args[0].exists())

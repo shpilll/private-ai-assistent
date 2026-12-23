@@ -45,6 +45,32 @@ class AgentRequest(BaseModel):
         return value
 
 
+class AssistantContinuation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=2000)]
+    question: Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class AgentRunRequest(AgentRequest):
+    continuation: AssistantContinuation | None = None
+
+    @field_validator("continuation", mode="wrap")
+    @classmethod
+    def advanced_continuation(cls, value, handler, info: ValidationInfo):
+        if info.data.get("mode") is None:
+            raise ValidationError.from_exception_data(
+                cls.__name__, [{"type": "extra_forbidden", "loc": (), "input": None}],
+            )
+        try:
+            return handler(value)
+        except ValidationError:
+            # A validation response must not echo the previous owner request.
+            raise ValidationError.from_exception_data(cls.__name__, [{
+                "type": "value_error", "loc": (), "input": None,
+                "ctx": {"error": ValueError("Provide only a request of 1–2000 and a question of 1–500 characters")},
+            }]) from None
+
+
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: StrictBool
@@ -54,11 +80,11 @@ def advanced_error(code, message):
     return {"status": "error", "error": {"code": code, "message": message}, "tools": []}
 
 
-def advanced_turn(data, state, context, *, history=(), stream=False):
+def advanced_turn(data, state, context, *, history=(), stream=False, clarify=False):
     try:
         yield from assistant_events(
             data.message, state.ai.tool_caller, state.engine, state.ai.embeddings, history,
-            mode=data.mode, context=context, stream=stream, limits=state.agent_limits,
+            mode=data.mode, context=context, stream=stream, limits=state.agent_limits, clarify=clarify,
         )
     except Exception:
         # Adapter exceptions may carry provider content or credentials.
@@ -67,11 +93,17 @@ def advanced_turn(data, state, context, *, history=(), stream=False):
 
 
 @router.post("/run")
-def run(data: AgentRequest, request: Request, response: Response,
+def run(data: AgentRunRequest, request: Request, response: Response,
         context: ExecutionContext = Depends(owner_execution)):
     if data.mode is not None:
         response.headers["Cache-Control"] = "no-store"
-        events = advanced_turn(data, request.app.state, context)
+        history = ()
+        if data.continuation is not None:
+            history = (
+                {"role": "user", "content": data.continuation.request},
+                {"role": "assistant", "content": data.continuation.question},
+            )
+        events = advanced_turn(data, request.app.state, context, history=history, clarify=True)
         return next((value for kind, value in events if kind == "result"),
                     advanced_error("internal_error", "The assistant turn could not finish."))
 

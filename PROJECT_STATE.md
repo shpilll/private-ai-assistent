@@ -7,6 +7,7 @@ LifeOS is a personal, single-owner, backend-first assistant. Development uses th
 - Phase 8 technical baseline `83ef1d1` passed 430 tests on a fresh no-key Compose stand and 35 bot tests with mocked transport. PostgreSQL and Telegram state were restored to a fresh project. The legacy React interface is retired. See [release verification](docs/lifeos/phase8-verification.md).
 - PostgreSQL head `0020_scheduled_plan_proposals`. Recovery on the pinned Phase 7 image passed with synthetic data. See the [local operations guide](docs/lifeos/local-operations.md).
 - Phase 8 live acceptance passed on the owner's local Windows deployment and is the basis for `v1.0.0`. The seven-day pilot remains pending. See the [live acceptance record](docs/lifeos/phase8-verification.md#live-acceptance).
+- Phase 8.1 adds conversational Telegram, task buttons, editable confirmation cards and short-lived clarification on `dev`. The fresh no-key regression passed 452 tests, with 53 focused Telegram tests and an isolated synthetic voice check. Live owner speech acceptance precedes the seven-day pilot. See [Phase 8.1 verification](docs/lifeos/phase8-1-verification.md).
 
 ## Decisions and constraints
 

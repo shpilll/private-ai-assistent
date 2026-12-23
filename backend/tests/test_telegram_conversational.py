@@ -1,0 +1,136 @@
+from datetime import UTC, date, datetime
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from app.telegram.menu import Menu
+from app.telegram.conversation import deadline
+from app.telegram.presentation import show_date
+
+
+class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.api = SimpleNamespace(read=AsyncMock(), assistant=AsyncMock())
+        self.session = SimpleNamespace(backend=self.api, execute=AsyncMock(),
+                                       issue=Mock(return_value='write'), issue_ui=Mock(return_value='ui'),
+                                       bind=Mock(), invalidate=Mock())
+        self.send = AsyncMock(return_value=6)
+        self.menu = Menu(self.send, AsyncMock(), clock=lambda: datetime(2026, 12, 27, 21, tzinfo=UTC))
+        self.api.read.return_value = httpx.Response(200, json={'timezone': 'Asia/Novosibirsk'})
+
+    def action(self):
+        return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
+
+    async def test_transcribed_task_resolves_weekday_and_can_replace_time(self):
+        await self.menu.converse('Добавь задачу подготовить резюме на вторник к 8 утра', self.session, voice=True)
+        self.assertIn('29 декабря 2026', self.send.await_args.args[0])
+        self.assertIn('08:00', self.send.await_args.args[0])
+        self.assertNotIn('create_task', self.send.await_args.args[0])
+        self.assertEqual(self.action()['data']['due_at'], '2026-12-29T08:00:00+07:00')
+        previous = self.session.issue.call_args.kwargs['group']
+        await self.menu.text('Перенеси её на 10', self.session)
+        self.session.invalidate.assert_called_once_with(previous)
+        self.assertEqual(self.action()['data']['due_at'], '2026-12-29T10:00:00+07:00')
+        self.assertNotEqual(self.session.issue.call_args.kwargs['group'], previous)
+        self.session.execute.assert_not_awaited()
+
+    async def test_manual_wizard_can_create_without_deadline_or_model(self):
+        await self.menu.text('Добавить задачу', self.session)
+        await self.menu.text('Подготовить резюме', self.session)
+        self.assertIn('Без срока', [label for label, _ in self.send.await_args.kwargs['buttons']])
+        action = self.session.issue_ui.call_args_list[0].args[0]
+        await self.menu.callback(self.session, action)
+        self.assertEqual(self.action(), {'operation': 'create_task', 'data': {'title': 'Подготовить резюме'}})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
+    async def test_model_clarification_keeps_one_prior_turn_and_quotes_voice(self):
+        self.api.assistant.side_effect = [
+            httpx.Response(200, json={'status': 'clarification',
+                                     'clarification': {'code': 'owner_clarification_required',
+                                                       'message': 'На какой день?'}}),
+            httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'}),
+        ]
+        await self.menu.converse('Покажи список по проекту', self.session, voice=True)
+        self.assertIn('Распознано', self.send.await_args.args[0])
+        await self.menu.text('На вторник', self.session)
+        self.api.assistant.assert_awaited_with('На вторник', mode='auto',
+                                              continuation={'request': 'Покажи список по проекту',
+                                                            'question': 'На какой день?'})
+
+    async def test_today_query_uses_real_tasks_without_model_or_plan(self):
+        rows = [
+            {'title': 'Дневная', 'status': 'todo', 'priority': 'high', 'due_date': '2026-12-28', 'due_at': None},
+            {'title': 'Когда-нибудь', 'status': 'todo', 'priority': 'normal', 'due_date': None, 'due_at': None},
+            {'title': 'Другая дата', 'status': 'todo', 'priority': 'normal', 'due_date': '2026-12-29', 'due_at': None},
+        ]
+        self.api.read.side_effect = [httpx.Response(200, json={'timezone': 'Asia/Novosibirsk'}),
+                                     httpx.Response(200, json=rows)]
+        await self.menu.converse('Какие у меня сегодня задачи?', self.session, voice=True)
+        message = self.send.await_args.args[0]
+        self.assertIn('Дневная', message)
+        self.assertIn('Без срока', message)
+        self.assertNotIn('Другая дата', message)
+        self.api.assistant.assert_not_called()
+
+    async def test_event_routes_to_auto_and_renders_exact_local_time(self):
+        action = {'operation': 'create_event', 'data': {'title': 'Звонок с Олей',
+                  'start_at': '2026-12-29T07:30:00Z', 'end_at': '2026-12-29T08:30:00Z'}}
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'preview', 'preview': {'actions': [action]}})
+        await self.menu.text('Поставь на вторник звонок с Олей в 14:30 на час', self.session)
+        self.api.assistant.assert_awaited_once_with('Поставь на вторник звонок с Олей в 14:30 на час', mode='auto')
+        shown = self.send.await_args.args[0]
+        self.assertIn('14:30', shown)
+        self.assertIn('15:30', shown)
+        self.assertNotIn('start_at', shown)
+        self.session.execute.assert_not_awaited()
+
+    def test_deadlines_clarify_missing_civil_time_and_resolve_next_year(self):
+        zone = ZoneInfo('Europe/Berlin')
+        self.assertEqual(deadline('5 января', date(2026, 12, 28), zone), {'due_date': '2027-01-05'})
+        with self.assertRaisesRegex(ValueError, 'перевода часов'):
+            deadline('2026-03-29 в 02:30', date(2026, 3, 28), zone)
+        with self.assertRaisesRegex(ValueError, 'Уточните ночное'):
+            deadline('завтра в 11 ночи', date(2026, 12, 28), zone)
+
+    async def test_reopening_task_list_retires_old_navigation_buttons(self):
+        timezone = httpx.Response(200, json={'timezone': 'Asia/Novosibirsk'})
+        rows = httpx.Response(200, json=[{'id': 42, 'title': 'Задача', 'status': 'todo', 'priority': 'normal'}])
+        self.api.read.side_effect = [timezone, rows, timezone, rows]
+        await self.menu.text('Задачи', self.session)
+        first = self.session.issue_ui.call_args.kwargs['group']
+        await self.menu.text('Задачи', self.session)
+        self.session.invalidate.assert_called_once_with(first)
+        self.assertNotEqual(first, self.session.issue_ui.call_args.kwargs['group'])
+
+    async def test_existing_note_action_uses_versioned_memory_route(self):
+        tag = '"' + 'a' * 64 + '"'
+        action = {'operation': 'update_note', 'target_id': 42, 'if_match': tag, 'data': {'body': 'Новое содержание'}}
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'preview', 'preview': {'actions': [action]}})
+        self.api.read.return_value = httpx.Response(200, json={'id': 42, 'title': 'Рабочая заметка'},
+                                                   headers={'ETag': tag})
+        await self.menu.text('/ai command Обнови рабочую заметку', self.session)
+        self.api.read.assert_awaited_once_with('/api/memory/notes/42', params=None)
+        self.assertIn('Рабочая заметка', self.send.await_args.args[0])
+        self.assertEqual(self.action(), action)
+
+    def test_receipt_without_cached_timezone_shows_explicit_offset(self):
+        self.assertIn('19:00 (UTC+03:00)', show_date('2026-12-29T19:00:00+03:00'))
+
+    async def test_learning_preview_uses_document_titles_and_paginates(self):
+        tag = '"' + 'a' * 64 + '"'
+        action = {'operation': 'update_learning_topic', 'target_id': 9, 'if_match': tag,
+                  'data': {'linked_document_ids': [201]}}
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'preview', 'preview': {'actions': [action]}})
+        self.api.read.side_effect = [
+            httpx.Response(200, json={'id': 9, 'title': 'SQL'}, headers={'ETag': tag}),
+            httpx.Response(200, json=[{'id': n, 'title': str(n)} for n in range(1, 201)]),
+            httpx.Response(200, json=[{'id': 201, 'title': 'Учебный документ'}]),
+        ]
+        await self.menu.text('/ai command Привяжи учебный документ к SQL', self.session)
+        self.assertIn('Учебный документ', self.send.await_args.args[0])
+        self.assertEqual(self.action(), action)

@@ -54,9 +54,9 @@ class BotNoKeyTests(IsolatedAsyncioTestCase):
                                             lambda session: menu.text(text, session))
 
             await handle(1, '/ai query Что сегодня?')
-            self.assertIn('Ручные команды', send.await_args.args[0])
+            self.assertIn('«Задачи»', send.await_args.args[0])
             await handle(2, '/add Подготовиться к собеседованию')
-            self.assertIn('#1', send.await_args.args[0])
+            self.assertIn('Задача создана «Подготовиться к собеседованию»', send.await_args.args[0])
             ingress = Ingress(OwnerIdentity(7, 7), Store(store_path), backend)
             duplicate = await handle(2, '/add Подготовиться к собеседованию')
             self.assertEqual(duplicate.status, 'duplicate')
@@ -68,7 +68,37 @@ class BotNoKeyTests(IsolatedAsyncioTestCase):
             self.assertEqual(path, 'lifeos-tasks.json')
             task, = json.loads(raw)['rows']
             self.assertEqual((task['title'], task['status']), ('Подготовиться к собеседованию', 'done'))
+
+            async def click(update_id, token):
+                button = Update(update_id, 7, 7, 'private', callback_data=token, message_id=100,
+                                callback_bot_message=True)
+                return await ingress.handle(button, ui_handler=menu.callback)
+
+            await handle(7, 'Добавить задачу')
+            await handle(8, 'Проверить мастер задач')
+            token = dict(send.await_args.kwargs['buttons'])['Без срока']
+            self.assertEqual((await click(9, token)).status, 'handled')
+            token = dict(send.await_args.kwargs['buttons'])['Создать']
+            created = await click(10, token)
+            self.assertEqual(created.value.status_code, 200)
+            self.assertEqual((await click(10, token)).status, 'duplicate')
+            self.assertEqual((await click(11, token)).status, 'stale')
+
+            await handle(12, 'Задачи')
+            token = dict(send.await_args.kwargs['buttons'])['Проверить мастер задач']
+            await click(13, token)
+            token = dict(send.await_args.kwargs['buttons'])['Завершить']
+            await click(14, token)
+            token = dict(send.await_args.kwargs['buttons'])['Завершить']
+            self.assertEqual((await click(15, token)).value.status_code, 200)
+            await handle(16, '/tasks')
+            self.assertIn('Проверить мастер задач', send.await_args.args[0])
+            rows = (await backend.read('/api/tasks')).json()
+            task, = [row for row in rows if row['title'] == 'Проверить мастер задач']
+            self.assertEqual(task['status'], 'done')
             with Session(engine) as db:
-                self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 1)
-                self.assertEqual(db.scalar(select(func.count()).select_from(TaskStatusHistory)), 1)
+                self.assertCountEqual(db.execute(select(Task.title, Task.status)).all(),
+                                      [('Подготовиться к собеседованию', 'done'), ('Проверить мастер задач', 'done')])
+                transitions = db.execute(select(TaskStatusHistory.task_id, TaskStatusHistory.to_status)).all()
+                self.assertCountEqual(transitions, [(1, 'done'), (task['id'], 'done')])
                 self.assertEqual(db.scalar(select(func.count()).select_from(Activity)), 1)
