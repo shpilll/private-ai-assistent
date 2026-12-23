@@ -88,3 +88,22 @@ def span(stage: str):
         record(stage, end - start)
         if stage in _LOCAL:
             timing.intervals.append((start, end))
+
+
+def agent_header(timing: Timing) -> str:
+    fields = ['1']
+    for stage in ('llm', 'tool'):
+        fields.extend((str(timing.totals.get(stage, 0)), str(timing.counts.get(stage, 0))))
+    return ','.join(fields)
+
+
+def read_agent_header(value: str | None) -> None:
+    timing = _current.get()
+    if timing is None:
+        return
+    parts = value.split(',') if value and len(value) <= 96 and value.isascii() else []
+    if len(parts) != 5 or parts[0] != '1' or any(not p.isdigit() or len(p) > 18 for p in parts):
+        timing.missing.update(('llm', 'tool'))
+        return
+    record('llm', int(parts[1]), int(parts[2]))
+    record('tool', int(parts[3]), int(parts[4]))

@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from app import latency
 from app.agent.context import ContextSnapshot
 from app.agent.limits import AgentLimits, TurnBudget, bounded_json, context_limit, truncate_utf8
 from app.agent.tools import ToolIssue
@@ -122,7 +123,8 @@ def _model_turn(caller, messages, definitions, budget, stream):
     options = supported_options(callback, timeout=budget.remaining_timeout(),
                                 max_response_bytes=budget.remaining_context_bytes)
     if not stream:
-        return callback(messages, definitions, **options), "", 0
+        with latency.span("llm"):
+            return callback(messages, definitions, **options), "", 0
 
     response = callback(messages, definitions, **options)
     deltas = []
@@ -174,7 +176,9 @@ def _advanced_tool(tool, name, arguments, budget, clean):
                 raise ToolIssue("clarification", "credential_in_action", "Provide action details without credentials.")
         if name == SEARCH and not budget.remaining_rag_bytes:
             return []
-        result = clean(tool.execute(args, budget=budget))
+        with latency.span("tool"):
+            raw = tool.execute(args, budget=budget)
+        result = clean(raw)
         budget.remaining_timeout()
         return _bounded_result(name, result, budget, keep_empty_hits=True)
     except ValidationError as exc:

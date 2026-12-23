@@ -9,6 +9,7 @@ from pydantic import (
 )
 from sqlalchemy.orm import Session
 
+from app import latency
 from app.agent.commands import CommandReceipt, CommandRequest, CommandService
 from app.agent.orchestrator import AssistantMode, assistant_events
 from app.agent.service import run_agent
@@ -103,9 +104,12 @@ def run(data: AgentRunRequest, request: Request, response: Response,
                 {"role": "user", "content": data.continuation.request},
                 {"role": "assistant", "content": data.continuation.question},
             )
-        events = advanced_turn(data, request.app.state, context, history=history, clarify=True)
-        return next((value for kind, value in events if kind == "result"),
-                    advanced_error("internal_error", "The assistant turn could not finish."))
+        with latency.capture(latency.monotonic_ns()) as timing:
+            events = advanced_turn(data, request.app.state, context, history=history, clarify=True)
+            result = next((value for kind, value in events if kind == "result"),
+                          advanced_error("internal_error", "The assistant turn could not finish."))
+        response.headers["X-LifeOS-Timing"] = latency.agent_header(timing)
+        return result
 
     providers = request.app.state.ai
     tools = registry(request.app.state.engine, providers.embeddings)

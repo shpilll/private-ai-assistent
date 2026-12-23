@@ -79,6 +79,7 @@ class BackendClient:
     async def _request(self, method: str, path: str, *, deadline: float = 15, **kwargs) -> httpx.Response:
         if not _API_PATH.fullmatch(path):
             raise ValueError("Expected a relative LifeOS API path")
+        header = None
         try:
             request = self._client.build_request(method, path, **kwargs)
             if len(request.content) > _MAX_REQUEST_BYTES or len(str(request.url)) > 4096:
@@ -88,13 +89,19 @@ class BackendClient:
                 async with asyncio.timeout(deadline):
                     response = await self._client.send(request, stream=True)
                     try:
-                        return await self._read_response(response)
+                        result = await self._read_response(response)
+                        if path == "/api/agent/run":
+                            header = response.headers.get("X-LifeOS-Timing")
+                        return result
                     finally:
                         await response.aclose()
         except (httpx.HTTPError, TimeoutError) as error:
             if isinstance(error, (httpx.TimeoutException, TimeoutError)):
                 latency.mark("timeout")
             raise BackendUnavailable() from None
+        finally:
+            if path == "/api/agent/run":
+                latency.read_agent_header(header)
 
     @staticmethod
     async def _read_response(response: httpx.Response) -> httpx.Response:
