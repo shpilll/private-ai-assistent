@@ -19,10 +19,56 @@ One synthetic Russian Ogg/Opus clip ran offline with local Whisper small, two CP
 - `decode`, `load` and `infer` are inside `stt`. `llm` and `tool` are inside `api`. An LLM count measures attempts at the model adapter, including a no-key refusal. It cannot establish the number of external HTTP requests. `render` covers instrumented formatting sections. `other_ms` excludes the union of measured top-level intervals. Do not add nested timings or percentiles.
 - A zero count means the step was not called. Missing nested metrics are unknown. For observed values report n, median and nearest-rank p95 separately by channel, phrasing, process temperature and outcome. For n below 20 this p95 is the sample maximum.
 
-## Owner testing pending
+## First owner session · 23 December 2026
+
+The 11 diagnostic rows from `d2376ff` match the order of the two supplied screenshots. The original outcome code `ok` included two failed date interactions. The table counts those in the observed latency, without treating them as successful commands. Times below are milliseconds from receipt of the polling batch through completion of the handler. A dash means no call.
+
+| Attempt | Observed result | STT | LLM | Tool | Local queue | Total |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | Start | — | — | — | 0.074 | 375.2 |
+| 2 | Task list | — | — | — | 0.070 | 314.1 |
+| 3 | Short text preview | — | — | — | 0.290 | 449.3 |
+| 4 | Cancel button | — | — | — | 0.075 | 1117.1 |
+| 5 | Voice, date rejected | 11282.0 | — | — | 0.134 | 11797.3 |
+| 6 | Full text misrouted | — | — | — | 0.060 | 316.0 |
+| 7 | Restart conversation | — | — | — | 0.068 | 183.3 |
+| 8 | Long text preview | — | 7432.4 | 9.6 | 0.090 | 8052.3 |
+| 9 | Voice answer | 9616.7 | 2094.5 | — | 0.057 | 12227.6 |
+| 10 | Task list after voice | — | — | — | 0.095 | 192.8 |
+| 11 | Voice clarification | 10312.2 | 9094.1 | — | 0.053 | 20025.5 |
+
+| Observed stage or channel | n | Median ms | p95 ms |
+|---|---:|---:|---:|
+| Text cycle, including manual commands | 7 | 316.0 | 8052.3 |
+| Voice cycle | 3 | 12227.6 | 20025.5 |
+| Callback cycle | 1 | 1117.1 | 1117.1 |
+| Audio download | 3 | 273.3 | 293.0 |
+| STT subprocess | 3 | 10312.2 | 11282.0 |
+| Audio decode | 3 | 31.4 | 100.7 |
+| Model load | 3 | 5237.5 | 5582.3 |
+| Inference | 3 | 4483.3 | 5461.0 |
+| Model adapter, attempts with calls only | 3 | 7432.4 | 9094.1 |
+| Executed tools | 1 | 9.6 | 9.6 |
+| Local queue | 11 | 0.074 | 0.290 |
+| Formatting | 11 | 0.201 | 0.880 |
+| Telegram send time per attempt | 11 | 152.8 | 289.7 |
+
+Each p95 is the maximum of a small sample. Each model-bearing attempt had one model call. Only attempt 8 executed a tool. STT dominated attempt 5 and most of attempt 9. Attempt 11 also spent 9.09 s in the model adapter. The prompt lengths, routing and process temperatures were uncontrolled. No paired speed comparison or general speech accuracy rate follows from this sample.
+
+### Findings and retest
+
+- Both text previews preserved title, date and time. The first voice transcript already contained a dotted single-digit hour with no evening qualifier. No audio was retained. The utterance and any loss of a qualifier during recognition cannot be reconstructed. This path made zero model calls. The old suffix matcher consumed the dotted clock as a calendar date with month zero and left the relative day in the title.
+- The failed draft stayed in the deadline step. The next complete request went directly to the date parser. Resetting the conversation removed the pending draft. The same request then reached the model and produced the expected preview.
+- The poller awaited attempt 9 before fetching the next batch. Attempt 10 arrived at approximately 21:15:02.495 in the screenshot clock, inferred from the log end time minus 192.8 ms. The outgoing message shows 21:14 with no seconds. Assuming aligned clocks, at least about 2.5 s preceded batch receipt. The exact queue share cannot be recovered. The 0.095 ms local queue starts after receipt. The preceding 12.23 s voice cycle is not a measurement of the task command's wait.
+- In `1d0a302`, dotted clocks following a day retain that day. Unqualified ambiguous voice hours prompt for a choice. A time-only reply retains the resolved date. New requests can leave the pending date or model question, while short date and time replies continue it. Repeat the two text paths, an ambiguous voice request followed by an explicit time, an explicit evening request and the voice/task-list pair.
+- The new optional `pre_poll_age_ms` measures message age at batch receipt using Telegram's second-resolution timestamp. It includes transport and polling delay, clock skew and up to one second of timestamp rounding. It is an estimate separate from monotonic `queue_ms` and `total_ms`. No source timestamps or message content are added to diagnostics. Polling remains sequential.
+
+## Owner retest pending
+
+The rebuilt `1d0a302` Telegram image passed 97 focused tests offline. A separate disposable Compose project passed 67 Telegram tests with PostgreSQL and a blank model key, including a manual workflow that also passed separately. The suites overlap. The 468-test full run above applies to the original baseline. Independent review identified a short follow-up regression that was reproduced, fixed and rechecked before deployment.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
 Follow the [owner protocol](../superpowers/plans/2026-12-23-lifeos-phase8-2.md#протокол-личного-теста-и-baseline). Record matching title, date and time separately for speech recognition and the proposed action. Collect only counts, durations and match flags. Each clip starts a fresh Whisper subprocess even when the API and bot are warm.
 
-Live timings, owner acceptance and the seven-day pilot remain open. No optimization decision has been made.
+The controlled baseline, owner acceptance and the seven-day pilot remain open. No performance settings were changed.
