@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,25 @@ from app.telegram.state import Store
 
 
 class LatencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_next_poll_age_is_separate_from_local_queue(self):
+        def update(uid, when):
+            message = SimpleNamespace(from_user=SimpleNamespace(id=7), chat=SimpleNamespace(id=7, type='private'),
+                                      message_id=uid, text='/tasks', voice=None, date=datetime.fromtimestamp(when, UTC))
+            return SimpleNamespace(update_id=uid, message=message, callback_query=None)
+
+        batches = [[update(1, 1000)], [update(2, 1002), update(3, 1005)], asyncio.CancelledError]
+        bot = SimpleNamespace(id=33, get_updates=AsyncMock(side_effect=batches))
+        with TemporaryDirectory() as tmp:
+            runner = TelegramRunner(bot, Ingress(OwnerIdentity(7, 7), Store(Path(tmp) / 'db'), None), voice=None)
+            runner._handler = AsyncMock(return_value=None)
+            with patch('app.telegram.runner.time', side_effect=[1000.5, 1012.5]), \
+                    patch.object(latency, 'monotonic_ns', return_value=123), \
+                    self.assertLogs('app.latency', 'INFO') as logs, self.assertRaises(asyncio.CancelledError):
+                await runner.poll()
+        rows = [json.loads(r.getMessage().removeprefix('LIFEOS_LATENCY ')) for r in logs.records]
+        self.assertEqual([r['pre_poll_age_ms'] for r in rows], [500, 10500, 7500])
+        self.assertEqual([(r['total_ms'], r['queue_ms']) for r in rows], [(0, 0)] * 3)
+
     async def test_store_time_is_not_queue(self):
         clock = [10]
 

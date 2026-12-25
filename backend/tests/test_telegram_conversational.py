@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app import latency
 from app.telegram.menu import Menu
 from app.telegram.conversation import deadline
 from app.telegram.presentation import show_date
@@ -24,6 +25,76 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
 
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
+
+    async def test_dotted_voice_time_keeps_date_and_requires_explicit_hour(self):
+        with latency.capture(0) as timing:
+            await self.menu.converse('Создай задачу Проверить макет завтра в 7.00.', self.session, voice=True)
+        question = self.send.await_args.args[0]
+        self.assertIn('07:00', question)
+        self.assertIn('19:00', question)
+        self.assertNotIn('годом', question)
+        self.assertEqual(timing.outcome, 'clarification')
+        self.session.issue.assert_not_called()
+        await self.menu.text('19:00', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Проверить макет', 'due_at': '2026-12-29T19:00:00+07:00'})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
+    async def test_explicit_times_and_dates_remain_distinct(self):
+        for value, expected in [('7.00 вечера', '19:00'), ('7.00 утра', '07:00'), ('19.05', '19:05'),
+                                ('семь вечера', '19:00'), ('07:00', '07:00')]:
+            with self.subTest(value=value):
+                await self.menu.converse(f'Создай задачу Макет завтра в {value}', self.session, voice=True)
+                self.assertEqual(self.action()['data'], {'title': 'Макет',
+                                 'due_at': f'2026-12-29T{expected}:00+07:00'})
+        self.assertEqual(deadline('7.05', date(2026, 12, 28), UTC), {'due_date': '2027-05-07'})
+        self.assertEqual(deadline('завтра в 7.00', date(2026, 12, 28), UTC),
+                         {'due_at': '2026-12-29T07:00:00+00:00'})
+
+    async def test_new_request_replaces_pending_deadline_or_model_question(self):
+        request = 'Пожалуйста, создай для меня задачу с названием Макет и поставь срок на завтра в 19:00'
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        for kind in ('due', 'edit_due', 'clarification', 'preview_edit'):
+            with self.subTest(kind=kind):
+                self.menu.interaction.set(kind, {'title': 'old', 'request': 'old', 'question': 'Когда?'}, 'prior')
+                self.api.assistant.reset_mock()
+                self.session.invalidate.reset_mock()
+                await self.menu.text(request, self.session)
+                self.api.assistant.assert_awaited_once_with(request, mode='auto')
+                self.session.invalidate.assert_called_once_with('prior')
+        self.session.execute.assert_not_awaited()
+
+    async def test_new_task_replaces_voice_question_without_start(self):
+        await self.menu.converse('Создай задачу Старое завтра в 7.00', self.session, voice=True)
+        await self.menu.text('Создай задачу Новое послезавтра в 09:00', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Новое', 'due_at': '2026-12-30T09:00:00+07:00'})
+        self.session.execute.assert_not_awaited()
+
+    async def test_dotted_time_reply_preserves_reviewed_date(self):
+        await self.menu.converse('Создай задачу Макет завтра в 7.00', self.session, voice=True)
+        await self.menu.text('19.00', self.session)
+        self.assertEqual(self.action()['data']['due_at'], '2026-12-29T19:00:00+07:00')
+        self.assertIsNone(self.menu.interaction.pending_day)
+
+    async def test_short_imperative_is_still_a_followup(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        context = {'request': 'Предыдущий запрос', 'question': 'На какой день?'}
+        for reply in ('Поставь на вторник', 'Покажи за вчера', 'Поставь 19:00', 'Покажи вчера'):
+            self.menu.interaction.set('clarification', context)
+            await self.menu.text(reply, self.session)
+            self.api.assistant.assert_awaited_with(reply, mode='auto', continuation=context)
+        await self.menu.converse('Создай задачу Макет завтра в 7.00', self.session, voice=True)
+        await self.menu.text('Поставь на 19:00', self.session)
+        self.assertEqual(self.action()['data']['due_at'], '2026-12-29T19:00:00+07:00')
+
+    async def test_voice_revision_does_not_guess_evening(self):
+        await self.menu.text('Создай задачу Макет завтра в 18:00', self.session)
+        await self.menu.converse('Перенеси на завтра в 7.00', self.session, voice=True)
+        self.assertIn('07:00', self.send.await_args.args[0])
+        self.assertIn('19:00', self.send.await_args.args[0])
+        self.session.issue.assert_called_once()
+        await self.menu.text('19:00', self.session)
+        self.assertEqual(self.action()['data']['due_at'], '2026-12-29T19:00:00+07:00')
 
     async def test_transcribed_task_resolves_weekday_and_can_replace_time(self):
         await self.menu.converse('Добавь задачу подготовить резюме на вторник к 8 утра', self.session, voice=True)

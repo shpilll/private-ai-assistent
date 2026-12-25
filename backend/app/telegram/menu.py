@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 
 from app import latency
 from app.telegram.client import BackendUnavailable
-from app.telegram.conversation import Interaction, MOVE, TASK_DATE, TASK_TEXT, TODAY_TASKS, deadline, local_date
+from app.telegram.conversation import (
+    AmbiguousHour, Interaction, MOVE, TASK_DATE, TASK_TEXT, TODAY_TASKS, deadline, is_new_request, local_date,
+)
 from app.telegram.ingress import Intent, UiAction
 from app.telegram.notification_transport import notification_text
 from app.telegram.presentation import ACTIONS, STATUS, details, safe, show_date, task_text
@@ -215,6 +217,9 @@ class Menu:
         kind = state.active()
         if kind and text.strip().rstrip('?!.,').casefold() in {'отмена', 'отмени', 'отмени это', 'не надо'}:
             return await self.callback(session, UiAction('cancel'))
+        if kind in {'due', 'edit_due', 'preview_edit', 'clarification'} and is_new_request(text):
+            self._clear(session)
+            kind = ''
         if kind in {'title', 'due', 'edit_due', 'edit_title'}:
             return await self._manual_input(session, text, voice=voice)
         if kind == 'preview_edit':
@@ -379,8 +384,11 @@ class Menu:
             return await self._due_prompt(session)
         day, zone = await self._local_day(session)
         try:
-            changes = deadline(text, day, zone)
+            changes = deadline(text, day, zone, pending_day=self.interaction.pending_day, voice=voice)
         except ValueError as error:
+            if isinstance(error, AmbiguousHour):
+                self.interaction.pending_day = error.day
+            latency.mark('clarification')
             prefix = f'Распознано: «{safe(transcript or text)}».\n' if voice else ''
             return await self.send(prefix + str(error), menu=True)
         return await self._task_from_form(session, changes, transcript=(transcript or text) if voice else None)
@@ -399,6 +407,7 @@ class Menu:
 
     async def _revise(self, session, text, *, voice=False):
         source = self.interaction.data
+        pending_day = self.interaction.pending_day
         actions = source['actions']
         self._clear(session)
         if len(actions) != 1 or actions[0]['operation'] not in {'create_task', 'update_task'}:
@@ -415,8 +424,11 @@ class Menu:
         if text.casefold() != 'без срока':
             day, zone = await self._local_day(session)
             try:
-                changes = deadline(text, day, zone, existing_day=local_date(old, zone) if old else None)
+                changes = deadline(text, day, zone, existing_day=local_date(old, zone) if old else None,
+                                   pending_day=pending_day, voice=voice)
             except ValueError as error:
+                self.interaction.pending_day = error.day if isinstance(error, AmbiguousHour) else pending_day
+                latency.mark('clarification')
                 prefix = f'Распознано: «{safe(text)}».\n' if voice else ''
                 return await self.send(prefix + str(error), menu=True)
         data.pop('due_at', None)

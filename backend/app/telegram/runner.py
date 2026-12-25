@@ -2,10 +2,12 @@
 
 import asyncio
 from contextlib import suppress
+from datetime import datetime
 import logging
 import os
 from pathlib import Path
 import signal
+from time import time
 
 from app import latency
 from app.telegram.client import BackendClient, BackendUnavailable
@@ -155,7 +157,7 @@ class TelegramRunner:
             latency.mark('error')
             return await menu.send(str(error))
 
-    async def handle(self, raw, *, received_ns=None):
+    async def handle(self, raw, *, received_ns=None, received_at=None):
         with latency.capture(received_ns if received_ns is not None else latency.monotonic_ns()) as timing:
             try:
                 await self._process(raw)
@@ -166,6 +168,12 @@ class TelegramRunner:
                 latency.mark('error')
                 raise
             finally:
+                # Telegram dates have second precision. Never add this wall-clock estimate to local spans.
+                sent = getattr(raw.message, 'date', None)
+                if received_at is not None and isinstance(sent, datetime) and sent.tzinfo is not None:
+                    age = received_at - sent.timestamp()
+                    if age >= 0:
+                        timing.pre_poll_age_ms = round(age * 1000)
                 kind = 'callback' if raw.callback_query else 'voice' if getattr(raw.message, 'voice', None) else (
                     'text' if getattr(raw.message, 'text', None) is not None else 'other')
                 timing.emit(kind)
@@ -273,13 +281,14 @@ class TelegramRunner:
                     request_timeout=35,
                 ))
                 received_ns = latency.monotonic_ns()
+                received_at = time()
                 self._poll_ready.set()
                 if not updates:
                     # The successful request has already acknowledged the previous batch.
                     offset = None
                 for update in updates:
                     try:
-                        await self.handle(update, received_ns=received_ns)
+                        await self.handle(update, received_ns=received_ns, received_at=received_at)
                     except (TelegramTransient, StoreFull):
                         if failed_update != update.update_id:
                             failed_update, failures = update.update_id, 0

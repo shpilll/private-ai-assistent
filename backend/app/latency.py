@@ -23,6 +23,7 @@ class Timing:
     counts: dict[str, int] = field(default_factory=dict)
     intervals: list[tuple[int, int]] = field(default_factory=list)
     missing: set[str] = field(default_factory=set)
+    pre_poll_age_ms: float | None = None
 
     def summary(self, end_ns: int) -> dict:
         covered = 0
@@ -31,7 +32,8 @@ class Timing:
             covered += max(0, end - max(start, cursor))
             cursor = max(cursor, end)
         total = end_ns - self.start
-        row = dict(schema=1, outcome=self.outcome, total_ms=total / 1e6, other_ms=(total - covered) / 1e6)
+        row = dict(schema=1, outcome=self.outcome, total_ms=total / 1e6, other_ms=(total - covered) / 1e6,
+                   pre_poll_age_ms=self.pre_poll_age_ms)
         for stage in _LOCAL + _NESTED:
             unavailable = stage in ('decode', 'load', 'infer') and 'stt' in self.counts and stage not in self.counts
             known = stage not in self.missing and not unavailable

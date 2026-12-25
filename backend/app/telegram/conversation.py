@@ -16,7 +16,12 @@ _HOURS = {word: number for number, forms in enumerate(
     ('ноль нулю', 'один часу', 'два двум', 'три трём трем', 'четыре четырём четырем',
      'пять пяти', 'шесть шести', 'семь семи', 'восемь восьми', 'девять девяти', 'десять десяти',
      'одиннадцать одиннадцати', 'двенадцать двенадцати')) for word in forms.split()}
-_HOUR = rf'(?P<hour>\d{{1,2}}|{"|".join(_HOURS)})(?::(?P<minute>\d{{2}}))?(?:\s+(?P<period>утра|дня|вечера|ночи))?'
+_HOUR = rf'(?P<hour>\d{{1,2}}|{"|".join(_HOURS)})(?:[:.](?P<minute>\d{{2}}))?(?:\s+(?P<period>утра|дня|вечера|ночи))?'
+_REQUEST = re.compile(
+    r'^(?:пожалуйста[,\s]+)?(?:создай|добавь|запиши|поставь|покажи|выведи|напомни|запланируй|скажи|найди)'
+    r'\s+(.+)',
+    re.IGNORECASE,
+)
 DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
 TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
 TASK_DATE = re.compile(rf'(?<!\S)(?:(?:в|на)\s+)?(?:{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?$', re.IGNORECASE)
@@ -28,6 +33,18 @@ TODAY_TASKS = re.compile(
 )
 
 
+def is_new_request(text: str) -> bool:
+    candidate = text.strip().rstrip('?!.,')
+    if TODAY_TASKS.fullmatch(candidate):
+        return True
+    match = _REQUEST.fullmatch(candidate)
+    if not match:
+        return False
+    # A short imperative can still answer the previous date/time question.
+    rest = re.sub(r'^(?:за|на|в|к)\s+', '', match[1], flags=re.IGNORECASE)
+    return not (rest.casefold() == 'вчера' or DATE_TEXT.fullmatch(rest) or re.fullmatch(_HOUR, rest, re.IGNORECASE))
+
+
 @dataclass
 class Interaction:
     """One conversation for the configured private owner, with no disk storage."""
@@ -36,13 +53,16 @@ class Interaction:
     data: dict = field(default_factory=dict)
     group: str | None = None
     expires: float = 0.0
+    pending_day: date | None = None
 
     def set(self, kind, data=None, group=None):
         self.kind, self.data, self.group = kind, data or {}, group
+        self.pending_day = None
         self.expires = monotonic() + 600
 
     def clear(self):
         self.kind, self.data, self.group, self.expires = '', {}, None, 0.0
+        self.pending_day = None
 
     def active(self):
         if self.expires <= monotonic():
@@ -72,7 +92,7 @@ def _calendar_date(today, day, month, year):
     return proposed
 
 
-def _local_time(match, day, zone):
+def _local_time(match, day, zone, *, voice):
     raw_hour = match['hour'].lower()
     hour = int(raw_hour) if raw_hour.isdecimal() else _HOURS[raw_hour]
     period = match['period'].lower() if match['period'] else None
@@ -88,29 +108,41 @@ def _local_time(match, day, zone):
         naive = datetime.combine(day, time(hour, int(match['minute'] or 0)))
     except ValueError:
         raise ValueError('Укажите существующее время от 00:00 до 23:59.') from None
+    if voice and not period and not raw_hour.startswith('0') and 1 <= hour <= 11:
+        raise AmbiguousHour(day, hour, naive.minute)
     alternatives = [naive.replace(tzinfo=zone, fold=fold) for fold in (0, 1)]
     if alternatives[0].utcoffset() != alternatives[1].utcoffset():
         raise ValueError('Это местное время неоднозначно или отсутствует из-за перевода часов. Укажите другое время.')
     return alternatives[0].isoformat()
 
 
-def deadline(text, today, zone, *, existing_day=None):
+class AmbiguousHour(ValueError):
+    def __init__(self, day, hour, minute):
+        self.day = day
+        super().__init__(f'Уточните время на {day:%d.%m}: {hour:02}:{minute:02} или {hour + 12:02}:{minute:02}?')
+
+
+def deadline(text, today, zone, *, existing_day=None, pending_day=None, voice=False):
     """Resolve an exact supported date or a time on the reviewed draft's date."""
     candidate = text.strip().rstrip('?!.,')
-    if match := DATE_TEXT.fullmatch(candidate):
+    candidate = re.sub(r'^поставь\s+(?:на\s+)?', '', candidate, flags=re.IGNORECASE)
+    clock = re.fullmatch(rf'(?:в\s+)?{_HOUR}', candidate, re.IGNORECASE)
+    if pending_day is not None and clock:
+        match, day = clock, pending_day
+    elif match := DATE_TEXT.fullmatch(candidate):
         try:
             day = _day_value(match['day'], today)
         except ValueError:
             raise ValueError('Укажите существующую дату с годом, например 2027-01-05.') from None
         if match['hour'] is None:
             return {'due_date': day.isoformat()}
-    elif existing_day is not None and (match := re.fullmatch(_HOUR, candidate, re.IGNORECASE)):
-        day = existing_day
+    elif existing_day is not None and clock:
+        match, day = clock, existing_day
     else:
         raise ValueError('Укажите дату и, при необходимости, время. Например, «завтра в 08:00».')
     if zone is None:
         raise ValueError('Для срока со временем задайте часовой пояс в настройках календаря.')
-    return {'due_at': _local_time(match, day, zone)}
+    return {'due_at': _local_time(match, day, zone, voice=voice)}
 
 
 def local_date(value, zone):
