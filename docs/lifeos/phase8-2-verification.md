@@ -126,11 +126,27 @@ The first voice message on `1cf2ac4` correctly triggered a choice between 07:00 
 
 Both attempts were classified as clarifications. The screenshot distinguishes the correct question from the incorrect one. Message age before polling was unavailable for the first attempt and estimated at 95 ms for the second.
 
-## Owner retest pending
+## Sixth owner session · 26 December 2026
 
 Code `0e8a699` distinguishes a new task command from a deadline-only reply after a conversational lead-in. For a new task with a deadline but no title, it drops the old draft, resolves the requested local date and asks for a title. Supplying the title should produce a confirmation card for that deadline. A date-only reply instead retains the prior title.
 
 The rebuilt bot passed 107 focused tests. The isolated no-key project passed 77 Telegram checks. A replay with a mock transcriber, real API and PostgreSQL returned the time question, then the title question, then a preview for the new title at 19:00. No model calls were made and the task list remained empty before confirmation.
+
+The next three live voice attempts on `0e8a699` yielded the following measurements. Each row represents one clip. Times are milliseconds. No tools ran.
+
+| Result | STT | LLM | Local queue | Total |
+|---|---:|---:|---:|---:|
+| Ambiguous hour, clarification | 17548.6 | — | 0.091 | 18015.0 |
+| Unclear hour after a pause, timeout | 13488.8 | 44946.6 | 0.079 | 59513.5 |
+| Split relative date with explicit evening hour, timeout | 14135.3 | 44936.9 | 0.087 | 60072.4 |
+
+Both later transcripts missed the local deadline pattern and reached the model adapter once each. The timeout occurred there. These measurements do not identify the upstream cause.
+
+## Owner retest pending
+
+Code `aaca681` accepts pauses and split relative dates in spoken task deadlines. It keeps the new day and requests an exact time when the hour is unintelligible. A clear evening hour with a missing title leads directly to a title question.
+
+The rebuilt bot passed 110 focused tests. The isolated no-key project passed 80 Telegram tests. A replay with a mock transcriber, real API and PostgreSQL produced three clarifications, a preview with the new title at 19:00 and a successful task list response. No model calls occurred. Live speech recognition still needs owner verification.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
