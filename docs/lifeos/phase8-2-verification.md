@@ -142,11 +142,29 @@ The next three live voice attempts on `0e8a699` yielded the following measuremen
 
 Both later transcripts missed the local deadline pattern and reached the model adapter once each. The timeout occurred there. These measurements do not identify the upstream cause.
 
-## Owner retest pending
+## Seventh owner session · 26 December 2026
 
 Code `aaca681` accepts pauses and split relative dates in spoken task deadlines. It keeps the new day and requests an exact time when the hour is unintelligible. A clear evening hour with a missing title leads directly to a title question.
 
-The rebuilt bot passed 110 focused tests. The isolated no-key project passed 80 Telegram tests. A replay with a mock transcriber, real API and PostgreSQL produced three clarifications, a preview with the new title at 19:00 and a successful task list response. No model calls occurred. Live speech recognition still needs owner verification.
+The rebuilt bot passed 110 focused tests. The isolated no-key project passed 80 Telegram tests. A replay with a mock transcriber, real API and PostgreSQL produced three clarifications, a preview with the new title at 19:00 and a successful task list response. No model calls occurred.
+
+The following live measurements on `aaca681` are in milliseconds. Each row represents one attempt. No tools ran. The earlier timeout predated this deployment.
+
+| Result | STT | LLM | Pre-poll age estimate | Local queue | Total after polling |
+|---|---:|---:|---:|---:|---:|
+| Garbled hour, redundant model question | 18338.6 | 6211.7 | — | 0.087 | 25332.6 |
+| Evening deadline, title requested | 12675.7 | — | — | 0.153 | 13172.2 |
+| Title supplied, correct preview | — | — | 97 | 0.119 | 367.1 |
+| Arithmetic question | 15632.2 | 4835.6 | — | 0.124 | 21018.5 |
+| Task list after voice | — | — | 18131 | 0.099 | 305.8 |
+
+The poller received the list command about 118 ms after voice handling finished. Its estimated age plus handling time was 18.44 s through completion. Telegram timestamps have second precision and the estimate includes transport and possible clock skew. Sequential polling accounts for the observed order. One sample cannot isolate the exact queue contribution or establish typical latency.
+
+## Owner retest pending
+
+Code `70f2107` treats the observed merged word after a spoken relative day as an unclear hour. It asks for a time without inferring a number. The regression test supplies a morning time and checks both the original title and the local deadline in the preview.
+
+The rebuilt bot passed 111 focused tests and the disposable no-key project passed 81 Telegram checks. Replaying both task transcripts with simulated STT and Telegram against the real API and PostgreSQL produced a time question, a new title question, a preview with only the new title and an empty task list. No model calls or task creations occurred.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
