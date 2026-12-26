@@ -34,7 +34,9 @@ _VOICE_TASK = re.compile(
 _VOICE_RELATIVE = re.compile(
     r'(?<!\S)(?:(?:на|в)\s+|^но\s+(?=после\s+завтра\b))?'
     r'(?P<day>сегодня|завтра|после\s*завтра)'
-    rf'(?:(?:\s*,\s*|\s+)(?:(?:в|к)\s+)?(?:{_HOUR}|(?P<unclear>[а-яё]+\s+(?:утра|дня|вечера|ночи))))?$',
+    rf'(?:(?:\s*,\s*|\s+)(?:(?:в|к)\s+)?(?:{_HOUR}|'
+    # STT can merge the preposition and hour into "всеми". Never infer a number from it.
+    r'(?P<unclear>всеми|[а-яё]+\s+(?:утра|дня|вечера|ночи))))?$',
     re.IGNORECASE,
 )
 _INFINITIVE = re.compile(r'[а-яё]+(?:ть|ти|чь)(?:ся|сь)?', re.IGNORECASE)
