@@ -24,6 +24,7 @@ _REQUEST = re.compile(
 )
 DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
 TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
+_VOICE_TASK = re.compile(r'создаю\s+задачу\s+(.+)', re.IGNORECASE)
 TASK_DATE = re.compile(rf'(?<!\S)(?:(?:в|на)\s+)?(?:{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?$', re.IGNORECASE)
 MOVE = re.compile(r'^(?:перенеси\s+(?:(?:е[её]|задачу|срок)\s+)?(?:на\s+)?|на\s+)(.+)$', re.IGNORECASE)
 TODAY_TASKS = re.compile(
@@ -31,6 +32,22 @@ TODAY_TASKS = re.compile(
     r'(?:задачи\s+(?:на\s+)?сегодня|(?:на\s+)?сегодня\s+задачи)|задачи на сегодня)',
     re.IGNORECASE,
 )
+
+
+def dated_task(text: str, *, voice: bool) -> tuple[str, str] | None:
+    candidate = text.strip().rstrip('?!.,')
+    match = TASK_TEXT.fullmatch(candidate)
+    if not match and voice and '?' not in text:
+        # Whisper can transcribe the imperative «создай» as «создаю».
+        match = _VOICE_TASK.fullmatch(candidate)
+    if not match:
+        return None
+    request = match[1]
+    when = TASK_DATE.search(request)
+    if not when:
+        return None
+    title = request[:when.start()].strip().strip('«»"')
+    return (title, when[0]) if title else None
 
 
 def is_new_request(text: str) -> bool:

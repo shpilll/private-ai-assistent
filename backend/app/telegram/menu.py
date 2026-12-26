@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from app import latency
 from app.telegram.client import BackendUnavailable
 from app.telegram.conversation import (
-    AmbiguousHour, Interaction, MOVE, TASK_DATE, TASK_TEXT, TODAY_TASKS, deadline, is_new_request, local_date,
+    AmbiguousHour, Interaction, MOVE, TODAY_TASKS, dated_task, deadline, is_new_request, local_date,
 )
 from app.telegram.ingress import Intent, UiAction
 from app.telegram.notification_transport import notification_text
@@ -217,6 +217,12 @@ class Menu:
         kind = state.active()
         if kind and text.strip().rstrip('?!.,').casefold() in {'отмена', 'отмени', 'отмени это', 'не надо'}:
             return await self.callback(session, UiAction('cancel'))
+        task = dated_task(text, voice=voice)
+        if task and kind not in {'title', 'edit_title'}:
+            title, when = task
+            self._clear(session)
+            state.set('due', {'title': title})
+            return await self._manual_input(session, when, voice=voice, transcript=text)
         if kind in {'due', 'edit_due', 'preview_edit', 'clarification'} and is_new_request(text):
             self._clear(session)
             kind = ''
@@ -228,14 +234,6 @@ class Menu:
             return await self._revise(session, move[1], voice=voice)
         if TODAY_TASKS.fullmatch(text.strip().rstrip('?!.,')):
             return await self._today_tasks(session)
-        if match := TASK_TEXT.fullmatch(text.strip().rstrip('?!.,')):
-            request = match[1]
-            when = TASK_DATE.search(request)
-            if when and request[:when.start()].strip():
-                title = request[:when.start()].strip().strip('«»"')
-                self._clear(session)
-                state.set('due', {'title': title})
-                return await self._manual_input(session, when[0], voice=voice, transcript=text)
         await self.assistant(text, session, voice=voice)
 
     async def _today_tasks(self, session):
@@ -779,6 +777,7 @@ class Menu:
         return await self._assistant_unavailable(text, voice, (data.get('error') or {}).get('code'))
 
     async def _assistant_unavailable(self, text, voice, code=None):
+        latency.assistant_failure(code)
         latency.mark('timeout' if code == 'timeout' else 'error')
         explanations = {'no_key': 'Языковая модель пока не подключена.',
                         'model_unavailable': 'Выбранная языковая модель сейчас недоступна.',

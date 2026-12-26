@@ -12,6 +12,10 @@ _LOG.setLevel(logging.INFO)
 _LOCAL = ('queue', 'download', 'stt', 'api', 'render', 'send')
 _NESTED = ('decode', 'load', 'infer', 'llm', 'tool')
 _OUTCOMES = ('ok', 'preview', 'clarification', 'error', 'timeout', 'uncertain', 'cancelled')
+_ASSISTANT_ERRORS = ('no_key', 'model_unavailable', 'rate_limit', 'timeout', 'transport', 'invalid_frame',
+                     'provider_error', 'call_limit', 'tool_limit', 'context_limit', 'message_limit',
+                     'invalid_history', 'internal_error', 'invalid_tool_arguments', 'tool_not_available',
+                     'tool_failed', 'read_unavailable')
 _current = ContextVar('timing', default=None)
 
 
@@ -24,6 +28,7 @@ class Timing:
     intervals: list[tuple[int, int]] = field(default_factory=list)
     missing: set[str] = field(default_factory=set)
     pre_poll_age_ms: float | None = None
+    assistant_error: str | None = None
 
     def summary(self, end_ns: int) -> dict:
         covered = 0
@@ -34,6 +39,8 @@ class Timing:
         total = end_ns - self.start
         row = dict(schema=1, outcome=self.outcome, total_ms=total / 1e6, other_ms=(total - covered) / 1e6,
                    pre_poll_age_ms=self.pre_poll_age_ms)
+        if self.assistant_error is not None:
+            row['assistant_error'] = self.assistant_error
         for stage in _LOCAL + _NESTED:
             unavailable = stage in ('decode', 'load', 'infer') and 'stt' in self.counts and stage not in self.counts
             known = stage not in self.missing and not unavailable
@@ -60,6 +67,12 @@ def mark(outcome: str) -> None:
     timing = _current.get()
     if timing and outcome in _OUTCOMES and _OUTCOMES.index(outcome) >= _OUTCOMES.index(timing.outcome):
         timing.outcome = outcome
+
+
+def assistant_failure(code: str | None) -> None:
+    timing = _current.get()
+    if timing:
+        timing.assistant_error = code if code in _ASSISTANT_ERRORS else 'unknown'
 
 
 def record(stage: str, ns: int, count: int = 1) -> None:

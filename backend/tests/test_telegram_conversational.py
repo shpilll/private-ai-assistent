@@ -26,6 +26,38 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_voice_first_person_task_keeps_evening_and_original_transcript(self):
+        phrase = 'Создаю задачу проверить макет завтра в 7 вечера.'
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error'})
+        for kind in ('', 'due'):
+            with self.subTest(kind=kind):
+                self.menu.interaction.set(kind, {'title': 'old'})
+                await self.menu.converse(phrase, self.session, voice=True)
+                self.api.assistant.assert_not_awaited()
+                self.assertEqual(self.action()['data'], {'title': 'проверить макет',
+                                                         'due_at': '2026-12-29T19:00:00+07:00'})
+                self.assertIn(phrase, self.send.await_args.args[0])
+                self.session.execute.assert_not_awaited()
+
+    async def test_first_person_variant_is_limited_to_dated_voice_requests(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        for text, voice in [('Создаю задачу Макет завтра в 7 вечера', False),
+                            ('Создаю задачу Макет', True), ('Создаю задачу Макет завтра?', True)]:
+            await self.menu.converse(text, self.session, voice=voice)
+            self.api.assistant.assert_awaited_with(text, mode='auto')
+        self.session.issue.assert_not_called()
+
+    async def test_model_failure_metrics_allow_only_known_codes(self):
+        for code, expected in [('invalid_frame', 'invalid_frame'), ('SECRET_CANARY', 'unknown')]:
+            self.api.assistant.return_value = httpx.Response(200, json={
+                'status': 'error', 'error': {'code': code, 'message': 'SECRET_CANARY'},
+            })
+            with latency.capture(0) as timing:
+                await self.menu.converse('SECRET_CANARY', self.session, voice=True)
+            row = timing.summary(1)
+            self.assertEqual(row['assistant_error'], expected)
+            self.assertNotIn('SECRET_CANARY', str(row))
+
     async def test_dotted_voice_time_keeps_date_and_requires_explicit_hour(self):
         with latency.capture(0) as timing:
             await self.menu.converse('Создай задачу Проверить макет завтра в 7.00.', self.session, voice=True)
