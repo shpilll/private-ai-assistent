@@ -160,11 +160,28 @@ The following live measurements on `aaca681` are in milliseconds. Each row repre
 
 The poller received the list command about 118 ms after voice handling finished. Its estimated age plus handling time was 18.44 s through completion. Telegram timestamps have second precision and the estimate includes transport and possible clock skew. Sequential polling accounts for the observed order. One sample cannot isolate the exact queue contribution or establish typical latency.
 
-## Owner retest pending
+## Eighth owner session · 26 December 2026
 
 Code `70f2107` treats the observed merged word after a spoken relative day as an unclear hour. It asks for a time without inferring a number. The regression test supplies a morning time and checks both the original title and the local deadline in the preview.
 
 The rebuilt bot passed 111 focused tests and the disposable no-key project passed 81 Telegram checks. Replaying both task transcripts with simulated STT and Telegram against the real API and PostgreSQL produced a time question, a new title question, a preview with only the new title and an empty task list. No model calls or task creations occurred.
+
+The following live measurements on `70f2107` are in milliseconds. Each row represents one attempt. Totals start at polling receipt.
+
+| Result | STT | LLM | Tools | Local queue | Total |
+|---|---:|---:|---:|---:|---:|
+| Ambiguous hour, correct question | 14321.8 | — | — | 0.182 | 14826.5 |
+| Explicit evening time, correct preview | — | — | — | 0.129 | 330.1 |
+| Cancel | — | — | — | 0.115 | 418.4 |
+| Clipped evening marker, two deadline rows | 15959.2 | 26282.7 | 23.9 | 0.072 | 43092.7 |
+
+The last transcript missed the local task grammar. The adapter recorded two model calls and three tool calls. The screenshot matches the preview produced for a date and a timestamp on the same local day. The [core contract](core.md) permits both fields independently. Telemetry contains no action payload, and the screenshot shows a preview only.
+
+## Owner retest pending
+
+Code `f9c9aaf` recognizes the observed spoken task verb variant and a clipped evening marker at the end of a task. The local preview binds only the exact timestamp. It preserves the original transcript and leaves general rendering and independent API fields unchanged.
+
+The rebuilt bot passed 112 focused tests and the disposable no-key project passed 82 Telegram checks. With simulated Telegram and STT, real API and PostgreSQL, the first voice request prompted a choice and the text response yielded a 19:00 preview. The second voice request yielded one deadline at 20:00. No model calls occurred and the list remained empty before confirmation.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
