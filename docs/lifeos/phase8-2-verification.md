@@ -100,9 +100,20 @@ The live voice request on `42162f5` produced a confirmation card with the expect
 
 Pre-poll age was unavailable. The adapter accounted for approximately 78% of this observed cycle. The parser recognized the hour and evening qualifier only when adjacent. The intermediate hour unit caused both the local matcher and the manual deadline parser to reject the phrase. The model handled the request successfully. Code `1cf2ac4` accepts Russian hour units followed by an explicit time of day and preserves the distinction between deadlines and durations.
 
-## Owner retest pending
+## Live evening deadline retest · 26 December 2026
 
-The `1cf2ac4` bot passed 104 focused tests offline. The isolated no-key project passed 74 Telegram tests. Replaying the latest transcript produced a preview for 19:00 with no model call or task write. A separate synthetic Russian recording passed through local Whisper and the parser with the correct evening deadline. Live latency on this build remains unmeasured.
+The `1cf2ac4` bot passed 104 focused tests offline. The isolated no-key project passed 74 Telegram tests. Replaying the latest transcript produced a preview for 19:00 with no model call or task write. A separate synthetic Russian recording passed through local Whisper and the parser with the correct evening deadline.
+
+The owner repeated the voice request and received the correct title and local deadline of 27 December at 19:00. The bot produced a preview without clarification. No creation was confirmed in this attempt.
+
+| Metric | Previous attempt | Retest |
+|---|---:|---:|
+| Bot cycle | 47.911 s | 16.368 s |
+| STT | 9.756 s | 15.729 s |
+| Model calls | 3 | 0 |
+| Tool executions | 3 | 0 |
+
+The retest took 31.54 s less (65.8%). This is one observation per build with matching recognized wording. STT accounted for 96.1% of the retest, including 8.837 s loading the model and 6.017 s running inference. Audio download took 270 ms, two API calls took 48 ms combined, and sending took 163 ms. Local queue time was 0.102 ms. The separate pre-poll age estimate was 231 ms, subject to Telegram timestamp precision and clock skew. This run did not test a second command queued behind voice.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
