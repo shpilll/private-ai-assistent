@@ -26,6 +26,48 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_unrecognized_voice_hour_asks_without_guessing_and_keeps_new_day(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error', 'error': {'code': 'timeout'}})
+        await self.menu.converse('Создай задачу проверить макет завтра в 7.', self.session, voice=True)
+        phrase = 'Давай создай задачу на послезавтра, всем вечера.'
+        await self.menu.converse(phrase, self.session, voice=True)
+        prompt = self.send.await_args.args[0]
+        self.assertIn(phrase, prompt)
+        self.assertIn('Уточните время на 30.12', prompt)
+        self.assertNotIn('19:00', prompt)
+        self.assertNotIn('07:00', prompt)
+        self.session.issue.assert_not_called()
+        await self.menu.text('20:30', self.session)
+        self.assertIn('Как назвать задачу на 30 декабря 2026, 20:30', self.send.await_args.args[0])
+        await self.menu.text('Презентация', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Презентация', 'due_at': '2026-12-30T20:30:00+07:00'})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
+    async def test_split_relative_day_with_pause_replaces_voice_question(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error', 'error': {'code': 'timeout'}})
+        await self.menu.converse('Давай создай задачу на послезавтра, всем вечера.', self.session, voice=True)
+        phrase = 'Давай создать задачу, но после завтра, в 7 часов вечера.'
+        await self.menu.converse(phrase, self.session, voice=True)
+        prompt = self.send.await_args.args[0]
+        self.assertIn(phrase, prompt)
+        self.assertIn('Как назвать задачу на 30 декабря 2026, 19:00', prompt)
+        self.session.issue.assert_not_called()
+        await self.menu.text('Презентация', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Презентация', 'due_at': '2026-12-30T19:00:00+07:00'})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
+    async def test_voice_pauses_do_not_change_title_or_absorb_multiple_tasks(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        await self.menu.converse('Создай задачу проверить макет, на после завтра, в семь вечера.', self.session, voice=True)
+        self.assertEqual(self.action()['data'], {'title': 'проверить макет', 'due_at': '2026-12-30T19:00:00+07:00'})
+        self.api.assistant.assert_not_called()
+        phrase = 'Создай задачи проверить макет и отправить отчёт послезавтра, в семь вечера.'
+        await self.menu.converse(phrase, self.session, voice=True)
+        self.api.assistant.assert_awaited_once_with(phrase, mode='auto')
+        self.session.issue.assert_called_once()
+
     async def test_fresh_voice_task_keeps_only_its_own_deadline_and_asks_for_title(self):
         await self.menu.converse('Создай задачу проверить макет завтра в 7.', self.session, voice=True)
         self.assertIn('07:00 или 19:00', self.send.await_args.args[0])

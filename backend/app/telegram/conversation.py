@@ -28,7 +28,14 @@ _REQUEST = re.compile(
 DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
 TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
 _VOICE_TASK = re.compile(
-    r'(?:добавь|создай|создаю|запиши)\s+задач(?P<ending>[уи])(?:\s*[:,]\s*|\s+)(?P<body>.+)', re.IGNORECASE,
+    r'(?:добавь|создай|создаю|создать|запиши)\s+задач(?P<ending>[уи])(?:\s*[:,]\s*|\s+)(?P<body>.+)', re.IGNORECASE,
+)
+# Match only a trailing spoken deadline. Keep pauses and split words elsewhere in the title.
+_VOICE_RELATIVE = re.compile(
+    r'(?<!\S)(?:(?:на|в)\s+|^но\s+(?=после\s+завтра\b))?'
+    r'(?P<day>сегодня|завтра|после\s*завтра)'
+    rf'(?:(?:\s*,\s*|\s+)(?:(?:в|к)\s+)?(?:{_HOUR}|(?P<unclear>[а-яё]+\s+(?:утра|дня|вечера|ночи))))?$',
+    re.IGNORECASE,
 )
 _INFINITIVE = re.compile(r'[а-яё]+(?:ть|ти|чь)(?:ся|сь)?', re.IGNORECASE)
 _LIST_BREAK = re.compile(r'[,;:!?./\n]|\b(?:и|или|а|затем|потом|также|ещё|еще)\b', re.IGNORECASE)
@@ -51,7 +58,9 @@ def dated_task(text: str, *, voice: bool) -> tuple[str | None, str] | None:
         request = match[1]
     else:
         return None
-    when = TASK_DATE.search(request)
+    when = _VOICE_RELATIVE.search(request) if spoken else None
+    if not when:
+        when = TASK_DATE.search(request)
     if not when:
         return None
     title = request[:when.start()].strip()
@@ -151,9 +160,12 @@ def _local_time(match, day, zone, *, voice):
 
 
 class AmbiguousHour(ValueError):
-    def __init__(self, day, hour, minute):
+    def __init__(self, day, hour=None, minute=0):
         self.day = day
-        super().__init__(f'Уточните время на {day:%d.%m}: {hour:02}:{minute:02} или {hour + 12:02}:{minute:02}?')
+        if hour is None:
+            super().__init__(f'Уточните время на {day:%d.%m}. Напишите часы и минуты в формате ЧЧ:ММ.')
+        else:
+            super().__init__(f'Уточните время на {day:%d.%m}: {hour:02}:{minute:02} или {hour + 12:02}:{minute:02}?')
 
 
 def deadline(text, today, zone, *, existing_day=None, pending_day=None, voice=False):
@@ -161,13 +173,16 @@ def deadline(text, today, zone, *, existing_day=None, pending_day=None, voice=Fa
     candidate = _LEAD_IN.sub('', text.strip().rstrip('?!.,'))
     candidate = re.sub(r'^поставь\s+(?:на\s+)?', '', candidate, flags=re.IGNORECASE)
     clock = re.fullmatch(rf'(?:в\s+)?{_HOUR}', candidate, re.IGNORECASE)
+    spoken = _VOICE_RELATIVE.fullmatch(candidate) if voice else None
     if pending_day is not None and clock:
         match, day = clock, pending_day
-    elif match := DATE_TEXT.fullmatch(candidate):
+    elif match := spoken or DATE_TEXT.fullmatch(candidate):
         try:
-            day = _day_value(match['day'], today)
+            day = _day_value(''.join(match['day'].split()) if spoken else match['day'], today)
         except ValueError:
             raise ValueError('Укажите существующую дату с годом, например 2027-01-05.') from None
+        if spoken and spoken['unclear']:
+            raise AmbiguousHour(day)
         if match['hour'] is None:
             return {'due_date': day.isoformat()}
     elif existing_day is not None and clock:
