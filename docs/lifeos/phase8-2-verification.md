@@ -1,6 +1,8 @@
 # Phase 8.2 Telegram latency verification
 
-## Technical checks
+The [final verification](#final-verification) covers the current dev build. Earlier sections record how the diagnostics and routing changed during owner testing.
+
+## Initial technical checks
 
 The code baseline is `d2376ff` on dev. Database head remains `0020_scheduled_plan_proposals`. The update keeps the existing model, process lifetime, polling order, command receipts and timeouts.
 
@@ -195,8 +197,34 @@ Both live voice requests produced a single deadline without clarification on `f9
 
 No LLM or tool calls occurred. Pre-poll age and client stopwatch measurements were unavailable. These two samples do not establish typical latency.
 
-## Controlled baseline pending
+## Final verification
 
-Follow the [owner protocol](../superpowers/plans/2026-12-23-lifeos-phase8-2.md#протокол-личного-теста-и-baseline). Record matching title, date and time separately for speech recognition and the proposed action. Collect only counts, durations and match flags. Each clip starts a fresh Whisper subprocess even when the API and bot are warm.
+On 26 December 2026 the full no-key regression passed **491 tests in 313.322 seconds** with zero skips on fresh Compose project `lifeos82-publish-f213c78`. The real PostgreSQL manual Telegram workflow passed again separately. The deployed bot image passed 112 focused checks offline. These counts overlap. Source `f213c78` has the same backend and Compose configuration as `f9c9aaf`. No additional STT rules, performance tuning or schema changes were made during final verification.
 
-The controlled baseline, owner acceptance and the seven-day pilot remain open. No performance settings were changed.
+### Controlled measurements
+
+The [protocol](../superpowers/plans/2026-12-23-lifeos-phase8-2.md#протокол-личного-теста-и-baseline) was run on a separate no-key Compose project with real API and PostgreSQL, the same Telegram image as dev, simulated Telegram transport and local Whisper small. The two Russian speech samples were synthesized locally and encoded as Ogg/Opus. Each group reused the same input. Voice used the spoken 24-hour form of 19:00. No owner audio was used.
+
+Each group has one first request after API and bot restart and five repeats without a restart. The four original first readings included a lazy aiogram import in the test harness. They were discarded and measured again after importing aiogram before handling updates, as the real poller does. Repeats were retained. Each voice attempt starts a new Whisper process. Times run from handler receipt to completion with simulated delivery. For five repeats the nearest-rank p95 is the maximum.
+
+| Group and result | First ms | Repeat median ms | Repeat p95 ms | Repeat median local queue ms |
+|---|---:|---:|---:|---:|
+| Short text, preview | 312.6 | 80.8 | 109.2 | 0.037 |
+| Long text, no key | 145.7 | 94.5 | 104.6 | 0.048 |
+| Short voice, no key | 14472.7 | 12349.0 | 15060.8 | 0.059 |
+| Long voice, no key | 11436.8 | 12125.0 | 14030.3 | 0.073 |
+
+| Voice group | First STT ms | Repeat STT median ms | Repeat STT p95 ms | Repeat load median ms | Repeat inference median ms |
+|---|---:|---:|---:|---:|---:|
+| Short | 14337.2 | 12223.9 | 14949.3 | 6581.5 | 4986.0 |
+| Long | 11303.8 | 12029.3 | 13866.4 | 6245.2 | 5561.9 |
+
+All six short text previews matched the title, local date and time. All twelve voice transcripts contained the expected title, relative day and hour markers. Both synthetic voice inputs and the long text took the assistant route. Each of those 18 attempts stopped at the adapter with `no_key`. No external model requests or tools ran. These times measure error handling. They do not measure successful LLM latency, and no card accuracy can be inferred for those attempts. Each attempt produced one reply. The test task list stayed empty. Voice requests emitted typing actions, and the subsequent manual commands succeeded without typing.
+
+A separate sequential polling check used delayed simulated speech, a configured local time zone and two batches. Both the preview path and the no-key path stopped typing before replying, then served the queued task list once. Captured test logs and diagnostics passed the synthetic marker and disposable token checks.
+
+### Decision and remaining limits
+
+The owner considered the evidence sufficient to identify the main delays. Local recognition dominates the isolated voice measurements. Live sessions also show model waits up to the timeout and delayed receipt of commands during sequential polling. Stop adding individual recognition exceptions. Retain the current settings and polling behavior.
+
+The controlled run excludes real Telegram delivery, individual speech variation and successful external model calls. Earlier owner sessions provide live examples separately. A complete live four-group comparison, client-side typing observation, explicit owner acceptance and the seven-day pilot remain unverified. No subsequent phase has started.
