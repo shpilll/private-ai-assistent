@@ -28,7 +28,7 @@ _REQUEST = re.compile(
 DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
 TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
 _VOICE_TASK = re.compile(
-    r'(?:добавь|создай|создаю|создать|запиши)\s+задач(?P<ending>[уи])(?:\s*[:,]\s*|\s+)(?P<body>.+)', re.IGNORECASE,
+    r'(?:добавь|создай|создаю|создая|создать|запиши)\s+задач(?P<ending>[уи])(?:\s*[:,]\s*|\s+)(?P<body>.+)', re.IGNORECASE,
 )
 # Match only a trailing spoken deadline. Keep pauses and split words elsewhere in the title.
 _VOICE_RELATIVE = re.compile(
@@ -55,7 +55,9 @@ def dated_task(text: str, *, voice: bool) -> tuple[str | None, str] | None:
     candidate = _LEAD_IN.sub('', text.strip().rstrip('?!.,'))
     spoken = _VOICE_TASK.fullmatch(candidate) if voice and '?' not in text else None
     if spoken:
-        request = spoken['body']
+        # Restore a clipped evening marker only at the end of a spoken task.
+        # The deadline grammar still requires a day and an hour.
+        request = re.sub(r'\bвечер$', 'вечера', spoken['body'], flags=re.IGNORECASE)
     elif match := TASK_TEXT.fullmatch(candidate):
         request = match[1]
     else:

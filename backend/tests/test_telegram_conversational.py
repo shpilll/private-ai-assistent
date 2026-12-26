@@ -26,6 +26,19 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_spoken_evening_with_truncated_endings_has_one_exact_deadline(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        for phrase in ('Создая задачу купить продукты после завтра в 8 вечер.',
+                       'Создай задачу купить продукты послезавтра в восемь вечера.'):
+            await self.menu.converse(phrase, self.session, voice=True)
+            prompt = self.send.await_args.args[0]
+            self.assertIn(phrase, prompt)
+            self.assertEqual(prompt.count('Срок:'), 1)
+            self.assertIn('30 декабря 2026, 20:00', prompt)
+            self.assertEqual(self.action()['data'], {'title': 'купить продукты', 'due_at': '2026-12-30T20:00:00+07:00'})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
     async def test_garbled_voice_hour_preserves_title_until_explicit_time(self):
         self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
         phrase = 'Создаю задачу проверить макет завтра всеми.'
