@@ -19,6 +19,7 @@ _HOURS = {word: number for number, forms in enumerate(
 # Keep the spoken unit tied to a time of day so a duration is not a deadline.
 _HOUR = (rf'(?P<hour>\d{{1,2}}|{"|".join(_HOURS)})(?:[:.](?P<minute>\d{{2}}))?'
          r'(?:\s+(?:час(?:а|ов)?\s+)?(?P<period>утра|дня|вечера|ночи))?')
+_LEAD_IN = re.compile(r'^давай[,\s]+', re.IGNORECASE)
 _REQUEST = re.compile(
     r'^(?:пожалуйста[,\s]+)?(?:создай|добавь|запиши|поставь|покажи|выведи|напомни|запланируй|скажи|найди)'
     r'\s+(.+)',
@@ -40,8 +41,9 @@ TODAY_TASKS = re.compile(
 )
 
 
-def dated_task(text: str, *, voice: bool) -> tuple[str, str] | None:
-    candidate = text.strip().rstrip('?!.,')
+def dated_task(text: str, *, voice: bool) -> tuple[str | None, str] | None:
+    """Return a task's optional title and explicit deadline, or None for other requests."""
+    candidate = _LEAD_IN.sub('', text.strip().rstrip('?!.,'))
     spoken = _VOICE_TASK.fullmatch(candidate) if voice and '?' not in text else None
     if spoken:
         request = spoken['body']
@@ -62,11 +64,11 @@ def dated_task(text: str, *, voice: bool) -> tuple[str, str] | None:
         if (len(words) < 2 or not _INFINITIVE.fullmatch(words[0]) or _LIST_BREAK.search(title)
                 or any(_INFINITIVE.fullmatch(word) for word in words[1:])):
             return None
-    return (title, when[0]) if title else None
+    return title or None, when[0]
 
 
 def is_new_request(text: str) -> bool:
-    candidate = text.strip().rstrip('?!.,')
+    candidate = _LEAD_IN.sub('', text.strip().rstrip('?!.,'))
     if TODAY_TASKS.fullmatch(candidate):
         return True
     match = _REQUEST.fullmatch(candidate)
@@ -156,7 +158,7 @@ class AmbiguousHour(ValueError):
 
 def deadline(text, today, zone, *, existing_day=None, pending_day=None, voice=False):
     """Resolve an exact supported date or a time on the reviewed draft's date."""
-    candidate = text.strip().rstrip('?!.,')
+    candidate = _LEAD_IN.sub('', text.strip().rstrip('?!.,'))
     candidate = re.sub(r'^поставь\s+(?:на\s+)?', '', candidate, flags=re.IGNORECASE)
     clock = re.fullmatch(rf'(?:в\s+)?{_HOUR}', candidate, re.IGNORECASE)
     if pending_day is not None and clock:

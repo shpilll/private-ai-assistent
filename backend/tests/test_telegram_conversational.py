@@ -26,6 +26,39 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_fresh_voice_task_keeps_only_its_own_deadline_and_asks_for_title(self):
+        await self.menu.converse('Создай задачу проверить макет завтра в 7.', self.session, voice=True)
+        self.assertIn('07:00 или 19:00', self.send.await_args.args[0])
+        with latency.capture(0) as timing:
+            await self.menu.converse('Давай создай задачу на послезавтра в 7 вечера.', self.session, voice=True)
+        prompt = self.send.await_args.args[0]
+        self.assertIn('Как назвать', prompt)
+        self.assertIn('30 декабря 2026, 19:00', prompt)
+        self.assertNotIn('макет', prompt)
+        self.assertEqual(timing.outcome, 'clarification')
+        self.session.issue.assert_not_called()
+        await self.menu.text('Сверить отчёт', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Сверить отчёт', 'due_at': '2026-12-30T19:00:00+07:00'})
+        self.api.assistant.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
+    async def test_dated_title_prompt_can_be_replaced_or_cancelled(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error'})
+        await self.menu.text('Создай задачу на завтра', self.session)
+        self.assertIn('Как назвать', self.send.await_args.args[0])
+        await self.menu.text('Отмена', self.session)
+        self.assertFalse(self.menu.interaction.active())
+        await self.menu.text('Давай, создай задачу на завтра', self.session)
+        await self.menu.text('Давай создай задачу Проверить план послезавтра в 08:00', self.session)
+        self.assertEqual(self.action()['data'], {'title': 'Проверить план', 'due_at': '2026-12-30T08:00:00+07:00'})
+        self.session.execute.assert_not_awaited()
+
+    async def test_time_only_followup_keeps_the_old_title(self):
+        await self.menu.converse('Создай задачу Макет завтра в 7', self.session, voice=True)
+        await self.menu.converse('Давай на послезавтра в семь вечера.', self.session, voice=True)
+        self.assertEqual(self.action()['data'], {'title': 'Макет', 'due_at': '2026-12-30T19:00:00+07:00'})
+        self.session.execute.assert_not_awaited()
+
     async def test_spoken_hour_units_work_without_model(self):
         self.api.assistant.return_value = httpx.Response(200, json={'status': 'error'})
         for value, expected in [('7 часов вечера', '19:00'), ('семь часов вечера', '19:00'),

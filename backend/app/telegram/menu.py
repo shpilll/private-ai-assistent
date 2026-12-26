@@ -221,12 +221,12 @@ class Menu:
         if task and kind not in {'title', 'edit_title'}:
             title, when = task
             self._clear(session)
-            state.set('due', {'title': title})
+            state.set('due', {'title': title} if title else {})
             return await self._manual_input(session, when, voice=voice, transcript=text)
-        if kind in {'due', 'edit_due', 'preview_edit', 'clarification'} and is_new_request(text):
+        if kind in {'due', 'dated_title', 'edit_due', 'preview_edit', 'clarification'} and is_new_request(text):
             self._clear(session)
             kind = ''
-        if kind in {'title', 'due', 'edit_due', 'edit_title'}:
+        if kind in {'title', 'dated_title', 'due', 'edit_due', 'edit_title'}:
             return await self._manual_input(session, text, voice=voice)
         if kind == 'preview_edit':
             return await self._revise(session, text, voice=voice)
@@ -271,7 +271,7 @@ class Menu:
         state = self.interaction
         state.active()
         if kind in {'task_no_due', 'task_due_skip'}:
-            if state.kind not in {'due', 'edit_due'}:
+            if state.kind not in {'due', 'edit_due'} or (state.kind == 'due' and not state.data.get('title')):
                 return await self.send('Черновик истёк. Начните заново из меню.', menu=True)
             return await self._task_from_form(session, {'due_date': None, 'due_at': None} if
                                               state.kind == 'edit_due' else {})
@@ -373,10 +373,10 @@ class Menu:
                             group=self.interaction.group)
 
     async def _manual_input(self, session, text, *, voice=False, transcript=None):
-        if self.interaction.kind in {'title', 'edit_title'}:
+        if self.interaction.kind in {'title', 'dated_title', 'edit_title'}:
             if not 1 <= len(text) <= 200:
                 return await self.send('Название должно содержать от 1 до 200 символов.', menu=True)
-            if self.interaction.kind == 'edit_title':
+            if self.interaction.kind in {'dated_title', 'edit_title'}:
                 return await self._task_from_form(session, {'title': text}, transcript=text if voice else None)
             self.interaction.set('due', {'title': text})
             return await self._due_prompt(session)
@@ -389,6 +389,12 @@ class Menu:
             latency.mark('clarification')
             prefix = f'Распознано: «{safe(transcript or text)}».\n' if voice else ''
             return await self.send(prefix + str(error), menu=True)
+        if self.interaction.kind == 'due' and not self.interaction.data.get('title'):
+            self.interaction.set('dated_title', changes)
+            latency.mark('clarification')
+            prefix = f'Распознано: «{safe(transcript or text)}»\n\n' if voice else ''
+            due = show_date(changes.get('due_at') or changes.get('due_date'), zone)
+            return await self.send(f'{prefix}Как назвать задачу на {due}?', menu=True)
         return await self._task_from_form(session, changes, transcript=(transcript or text) if voice else None)
 
     async def _task_from_form(self, session, changes, *, transcript=None):
