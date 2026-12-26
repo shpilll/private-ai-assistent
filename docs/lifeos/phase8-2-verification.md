@@ -81,9 +81,28 @@ The attempt took 27.151 s from polling to completion. The bot spent 0.431 s down
 
 Code `42162f5` accepts a pause after the task noun in speech. A plural form is eligible for a single preview only with a deadline and a title starting with one apparent infinitive, without common list separators or another apparent infinitive. This is a conservative language heuristic. Typed plural requests, explicit questions and suspected lists stay on the conversational path. The owner must still confirm a preview.
 
+The `42162f5` image passed 102 focused tests. The isolated no-key project passed 72 Telegram checks. Replaying the plural transcript against the isolated API produced a preview for 19:00, zero model calls and no saved task. Separately, a synthetic Russian Ogg/Opus clip passed through local Whisper and the deadline parser with the correct evening time. A live recording remains necessary to verify the owner's speech.
+
+## Fourth owner session · 26 December 2026
+
+The live voice request on `42162f5` produced a confirmation card with the expected task title and local deadline of 27 December at 19:00. The screenshot confirms the preview only. The transcript preserved the word for hours and the evening qualifier.
+
+| Measurement | Elapsed |
+|---|---:|
+| Bot cycle from polling, n = 1 | 47.911 s |
+| Local queue | 0.089 ms |
+| Audio download | 0.301 s |
+| STT, including 5.525 s model load and 3.704 s inference | 9.756 s |
+| API, two calls | 37.547 s |
+| Model adapter within API, three calls | 37.460 s |
+| Tools within API, three executions | 19.483 ms |
+| Telegram send | 0.163 s |
+
+Pre-poll age was unavailable. The adapter accounted for approximately 78% of this observed cycle. The parser recognized the hour and evening qualifier only when adjacent. The intermediate hour unit caused both the local matcher and the manual deadline parser to reject the phrase. The model handled the request successfully. Code `1cf2ac4` accepts Russian hour units followed by an explicit time of day and preserves the distinction between deadlines and durations.
+
 ## Owner retest pending
 
-The `42162f5` image passed 102 focused tests. The isolated no-key project passed 72 Telegram checks. Replaying the plural transcript against the isolated API produced a preview for 19:00, zero model calls and no saved task. Separately, a synthetic Russian Ogg/Opus clip passed through local Whisper and the deadline parser with the correct evening time. A live recording remains necessary to verify the owner's speech.
+The `1cf2ac4` bot passed 104 focused tests offline. The isolated no-key project passed 74 Telegram tests. Replaying the latest transcript produced a preview for 19:00 with no model call or task write. A separate synthetic Russian recording passed through local Whisper and the parser with the correct evening deadline. Live latency on this build remains unmeasured.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
