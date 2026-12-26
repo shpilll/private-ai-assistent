@@ -115,6 +115,23 @@ The owner repeated the voice request and received the correct title and local de
 
 The retest took 31.54 s less (65.8%). This is one observation per build with matching recognized wording. STT accounted for 96.1% of the retest, including 8.837 s loading the model and 6.017 s running inference. Audio download took 270 ms, two API calls took 48 ms combined, and sending took 163 ms. Local queue time was 0.102 ms. The separate pre-poll age estimate was 231 ms, subject to Telegram timestamp precision and clock skew. This run did not test a second command queued behind voice.
 
+## Fifth owner session · 26 December 2026
+
+The first voice message on `1cf2ac4` correctly triggered a choice between 07:00 and 19:00 for the next day. The second explicitly requested a new task with a different day and an evening time but omitted its title. The bot treated the whole message as a deadline reply because the command matcher did not recognize the conversational lead-in and required a title. The local parser asked for the date again.
+
+| Voice attempt | Bot cycle | STT | Local queue | Model / tool calls |
+|---|---:|---:|---:|---:|
+| Correct time clarification | 15.158 s | 14.659 s | 0.132 ms | 0 / 0 |
+| Misrouted new task | 18.300 s | 17.270 s | 0.119 ms | 0 / 0 |
+
+Both attempts were classified as clarifications. The screenshot distinguishes the correct question from the incorrect one. Message age before polling was unavailable for the first attempt and estimated at 95 ms for the second.
+
+## Owner retest pending
+
+Code `0e8a699` distinguishes a new task command from a deadline-only reply after a conversational lead-in. For a new task with a deadline but no title, it drops the old draft, resolves the requested local date and asks for a title. Supplying the title should produce a confirmation card for that deadline. A date-only reply instead retains the prior title.
+
+The rebuilt bot passed 107 focused tests. The isolated no-key project passed 77 Telegram checks. A replay with a mock transcriber, real API and PostgreSQL returned the time question, then the title question, then a preview for the new title at 19:00. No model calls were made and the task list remained empty before confirmation.
+
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
 Follow the [owner protocol](../superpowers/plans/2026-12-23-lifeos-phase8-2.md#протокол-личного-теста-и-baseline). Record matching title, date and time separately for speech recognition and the proposed action. Collect only counts, durations and match flags. Each clip starts a fresh Whisper subprocess even when the API and bot are warm.
