@@ -26,6 +26,38 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_voice_single_action_with_plural_noun_and_pause(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Уточните'})
+        for phrase in ('Создай задачи, проверить макет завтра в 7 вечера.',
+                       'Добавь задачи: проверить макет, завтра в 19:00.',
+                       'Создай задачу, проверить макет завтра в семь вечера.',
+                       'Создаю задачи проверить макет завтра в 19.00.'):
+            with self.subTest(phrase=phrase):
+                self.api.assistant.reset_mock()
+                self.menu.interaction.set('clarification', {'request': 'old', 'question': 'Когда?'})
+                await self.menu.converse(phrase, self.session, voice=True)
+                self.api.assistant.assert_not_awaited()
+                self.assertEqual(self.action()['data'], {'title': 'проверить макет',
+                                                         'due_at': '2026-12-29T19:00:00+07:00'})
+                self.assertIn(phrase, self.send.await_args.args[0])
+                self.session.execute.assert_not_awaited()
+
+    async def test_voice_plural_does_not_merge_lists_or_change_text_routing(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Ответ'})
+        for phrase, voice in [('Создай задачи, проверить макет завтра в 7 вечера.', False),
+                              ('Создай задачи проверить макет и написать отчёт завтра', True),
+                              ('Создай задачи: проверить макет, отправить письмо завтра', True),
+                              ('Создай задачи проверить макет отправить отчёт завтра', True),
+                              ('Создай задачи проверить макет сегодня и отчёт завтра', True),
+                              ('Создай задачи: макет, отчёт завтра', True),
+                              ('Создай задачи, проверить макет завтра?', True),
+                              ('Создай задачи, проверить макет', True)]:
+            with self.subTest(phrase=phrase):
+                await self.menu.converse(phrase, self.session, voice=voice)
+                self.api.assistant.assert_awaited_with(phrase, mode='auto')
+        self.session.issue.assert_not_called()
+        self.session.execute.assert_not_awaited()
+
     async def test_voice_first_person_task_keeps_evening_and_original_transcript(self):
         phrase = 'Создаю задачу проверить макет завтра в 7 вечера.'
         self.api.assistant.return_value = httpx.Response(200, json={'status': 'error'})

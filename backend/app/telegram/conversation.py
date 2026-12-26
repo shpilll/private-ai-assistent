@@ -24,7 +24,11 @@ _REQUEST = re.compile(
 )
 DATE_TEXT = re.compile(rf'(?:(?:в|на)\s+)?(?P<day>{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?', re.IGNORECASE)
 TASK_TEXT = re.compile(r'^(?:добавь|создай|запиши)\s+задачу\s+(.+)$', re.IGNORECASE)
-_VOICE_TASK = re.compile(r'создаю\s+задачу\s+(.+)', re.IGNORECASE)
+_VOICE_TASK = re.compile(
+    r'(?:добавь|создай|создаю|запиши)\s+задач(?P<ending>[уи])(?:\s*[:,]\s*|\s+)(?P<body>.+)', re.IGNORECASE,
+)
+_INFINITIVE = re.compile(r'[а-яё]+(?:ть|ти|чь)(?:ся|сь)?', re.IGNORECASE)
+_LIST_BREAK = re.compile(r'[,;:!?./\n]|\b(?:и|или|а|затем|потом|также|ещё|еще)\b', re.IGNORECASE)
 TASK_DATE = re.compile(rf'(?<!\S)(?:(?:в|на)\s+)?(?:{_DAY})(?:\s+(?:(?:в|к)\s+)?{_HOUR})?$', re.IGNORECASE)
 MOVE = re.compile(r'^(?:перенеси\s+(?:(?:е[её]|задачу|срок)\s+)?(?:на\s+)?|на\s+)(.+)$', re.IGNORECASE)
 TODAY_TASKS = re.compile(
@@ -36,17 +40,26 @@ TODAY_TASKS = re.compile(
 
 def dated_task(text: str, *, voice: bool) -> tuple[str, str] | None:
     candidate = text.strip().rstrip('?!.,')
-    match = TASK_TEXT.fullmatch(candidate)
-    if not match and voice and '?' not in text:
-        # Whisper can transcribe the imperative «создай» as «создаю».
-        match = _VOICE_TASK.fullmatch(candidate)
-    if not match:
+    spoken = _VOICE_TASK.fullmatch(candidate) if voice and '?' not in text else None
+    if spoken:
+        request = spoken['body']
+    elif match := TASK_TEXT.fullmatch(candidate):
+        request = match[1]
+    else:
         return None
-    request = match[1]
     when = TASK_DATE.search(request)
     if not when:
         return None
-    title = request[:when.start()].strip().strip('«»"')
+    title = request[:when.start()].strip()
+    if spoken:
+        title = title.removesuffix(',').rstrip()
+    title = title.strip('«»"')
+    if spoken and spoken['ending'].casefold() == 'и':
+        # A plural noun may be a recognition error. Only preview a single clear action.
+        words = title.split()
+        if (len(words) < 2 or not _INFINITIVE.fullmatch(words[0]) or _LIST_BREAK.search(title)
+                or any(_INFINITIVE.fullmatch(word) for word in words[1:])):
+            return None
     return (title, when[0]) if title else None
 
 
