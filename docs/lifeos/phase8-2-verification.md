@@ -71,9 +71,19 @@ The start command took 281 ms. The single voice attempt took 26.251 s, including
 
 The transcript retained an explicit evening qualifier but used a first-person verb. The local task matcher accepted only imperatives. The assistant fallback returned an error whose exact code was not recorded. No task was applied. In `5ba0d16` the local preview also accepts this recognition variant in a voice request with a title and deadline. It leaves questions marked with a question mark and typed first-person statements on the assistant path. Future assistant failures include an allowlisted code or `unknown`, without the provider message.
 
-## Owner retest pending
+## Third owner session · 26 December 2026
 
 The rebuilt `5ba0d16` bot passed 100 focused tests offline. The isolated no-key project passed 70 Telegram tests. Replaying the supplied transcript through a mock voice provider and the real isolated API produced a 19:00 preview with no model call. The task list stayed empty. This verifies routing after recognition. Repeat with a real voice message to check the complete path.
+
+The next live voice attempt retained the evening qualifier but used a plural task noun followed by a comma. The model returned a request for clarification and called no tools. The response was logged as `ok` because the provider returned a free-form answer. The screenshot establishes that the user received a clarification instead of a preview.
+
+The attempt took 27.151 s from polling to completion. The bot spent 0.431 s downloading audio, 10.205 s in STT (0.026 s decoding, 5.414 s loading and 4.286 s inference), 16.298 s in the API (one 16.234 s model call), and 0.164 s sending. Local queue time was 0.144 ms. Pre-poll age was unavailable. This is a single observation.
+
+Code `42162f5` accepts a pause after the task noun in speech. A plural form is eligible for a single preview only with a deadline and a title starting with one apparent infinitive, without common list separators or another apparent infinitive. This is a conservative language heuristic. Typed plural requests, explicit questions and suspected lists stay on the conversational path. The owner must still confirm a preview.
+
+## Owner retest pending
+
+The `42162f5` image passed 102 focused tests. The isolated no-key project passed 72 Telegram checks. Replaying the plural transcript against the isolated API produced a preview for 19:00, zero model calls and no saved task. Separately, a synthetic Russian Ogg/Opus clip passed through local Whisper and the deadline parser with the correct evening time. A live recording remains necessary to verify the owner's speech.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
