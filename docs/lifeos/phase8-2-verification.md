@@ -63,9 +63,17 @@ Each p95 is the maximum of a small sample. Each model-bearing attempt had one mo
 - In `1d0a302`, dotted clocks following a day retain that day. Unqualified ambiguous voice hours prompt for a choice. A time-only reply retains the resolved date. New requests can leave the pending date or model question, while short date and time replies continue it. Repeat the two text paths, an ambiguous voice request followed by an explicit time, an explicit evening request and the voice/task-list pair.
 - The new optional `pre_poll_age_ms` measures message age at batch receipt using Telegram's second-resolution timestamp. It includes transport and polling delay, clock skew and up to one second of timestamp rounding. It is an estimate separate from monotonic `queue_ms` and `total_ms`. No source timestamps or message content are added to diagnostics. Polling remains sequential.
 
-## Owner retest pending
+## Second owner session · 26 December 2026
 
 The rebuilt `1d0a302` Telegram image passed 97 focused tests offline. A separate disposable Compose project passed 67 Telegram tests with PostgreSQL and a blank model key, including a manual workflow that also passed separately. The suites overlap. The 468-test full run above applies to the original baseline. Independent review identified a short follow-up regression that was reproduced, fixed and rechecked before deployment.
+
+The start command took 281 ms. The single voice attempt took 26.251 s, including 0.321 s download, 13.762 s STT, 11.534 s API time and 0.560 s sending. Within STT, decoding took 0.035 s, model loading 8.528 s and inference 4.321 s. The API recorded one model call (11.271 s) and zero tool executions. Local queue time was 0.078 ms. Message age before polling was unavailable for both updates.
+
+The transcript retained an explicit evening qualifier but used a first-person verb. The local task matcher accepted only imperatives. The assistant fallback returned an error whose exact code was not recorded. No task was applied. In `5ba0d16` the local preview also accepts this recognition variant in a voice request with a title and deadline. It leaves questions marked with a question mark and typed first-person statements on the assistant path. Future assistant failures include an allowlisted code or `unknown`, without the provider message.
+
+## Owner retest pending
+
+The rebuilt `5ba0d16` bot passed 100 focused tests offline. The isolated no-key project passed 70 Telegram tests. Replaying the supplied transcript through a mock voice provider and the real isolated API produced a 19:00 preview with no model call. The task list stayed empty. This verifies routing after recognition. Repeat with a real voice message to check the complete path.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
 
