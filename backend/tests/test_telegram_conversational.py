@@ -26,6 +26,29 @@ class ConversationalMenuTests(unittest.IsolatedAsyncioTestCase):
     def action(self):
         return json.loads(self.session.issue.call_args.args[0]._encoded)['body']['actions'][0]
 
+    async def test_spoken_hour_units_work_without_model(self):
+        self.api.assistant.return_value = httpx.Response(200, json={'status': 'error'})
+        for value, expected in [('7 часов вечера', '19:00'), ('семь часов вечера', '19:00'),
+                                ('7 часов утра', '07:00'), ('три часа дня', '15:00'),
+                                ('один час дня', '13:00')]:
+            with self.subTest(value=value):
+                phrase = f'Создай задачу проверить макет завтра в {value}.'
+                await self.menu.converse(phrase, self.session, voice=True)
+                self.api.assistant.assert_not_awaited()
+                self.assertEqual(self.action()['data'], {'title': 'проверить макет',
+                                                         'due_at': f'2026-12-29T{expected}:00+07:00'})
+                self.assertIn(phrase, self.send.await_args.args[0])
+                self.session.execute.assert_not_awaited()
+
+    def test_hour_units_keep_calendar_day_and_do_not_consume_duration(self):
+        today = date(2026, 12, 31)
+        self.assertEqual(deadline('завтра в семь часов вечера', today, UTC),
+                         {'due_at': '2027-01-01T19:00:00+00:00'})
+        with self.assertRaises(ValueError):
+            deadline('завтра на 7 часов', today, UTC)
+        with self.assertRaises(ValueError):
+            deadline('завтра 7 часов', today, UTC)
+
     async def test_voice_single_action_with_plural_noun_and_pause(self):
         self.api.assistant.return_value = httpx.Response(200, json={'status': 'answer', 'answer': 'Уточните'})
         for phrase in ('Создай задачи, проверить макет завтра в 7 вечера.',
