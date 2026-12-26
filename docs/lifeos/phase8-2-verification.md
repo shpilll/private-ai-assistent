@@ -177,13 +177,25 @@ The following live measurements on `70f2107` are in milliseconds. Each row repre
 
 The last transcript missed the local task grammar. The adapter recorded two model calls and three tool calls. The screenshot matches the preview produced for a date and a timestamp on the same local day. The [core contract](core.md) permits both fields independently. Telemetry contains no action payload, and the screenshot shows a preview only.
 
-## Owner retest pending
+## Ninth owner session · 26 December 2026
 
 Code `f9c9aaf` recognizes the observed spoken task verb variant and a clipped evening marker at the end of a task. The local preview binds only the exact timestamp. It preserves the original transcript and leaves general rendering and independent API fields unchanged.
 
 The rebuilt bot passed 112 focused tests and the disposable no-key project passed 82 Telegram checks. With simulated Telegram and STT, real API and PostgreSQL, the first voice request prompted a choice and the text response yielded a 19:00 preview. The second voice request yielded one deadline at 20:00. No model calls occurred and the list remained empty before confirmation.
 
 The verified images were started locally with a single Telegram poller. The deployment retained the existing database container and Telegram volume. Snapshot checks verified hashes for PostgreSQL and Telegram state before the switch.
+
+Both live voice requests produced a single deadline without clarification on `f9c9aaf`. Compared with the test prompts, title, day and time matched semantically in both LifeOS transcripts and both previews. The first preview was cancelled. No confirmation was observed for the second. The first transcript used a split relative day with a complete evening marker, so the exact clipped ending remains covered by automated replay only.
+
+| Attempt | STT ms | Local queue ms | Total after polling ms |
+|---|---:|---:|---:|
+| Evening preview | 20748.9 | 0.096 | 21650.7 |
+| Cancel | — | 0.123 | 398.0 |
+| Morning preview | 17158.4 | 0.102 | 18277.9 |
+
+No LLM or tool calls occurred. Pre-poll age and client stopwatch measurements were unavailable. These two samples do not establish typical latency.
+
+## Controlled baseline pending
 
 Follow the [owner protocol](../superpowers/plans/2026-12-23-lifeos-phase8-2.md#протокол-личного-теста-и-baseline). Record matching title, date and time separately for speech recognition and the proposed action. Collect only counts, durations and match flags. Each clip starts a fresh Whisper subprocess even when the API and bot are warm.
 
